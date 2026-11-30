@@ -43,6 +43,22 @@ bash scripts/publish-dataset-image.sh swebench/sweb.eval.x86_64.astropy_1776_ast
 
 The object key defaults to `dataset-images/<sha256 of the image reference>.tar.gz`; the Aliyun OSS internal endpoint is derived from `s3_endpoint`, and `S3_INTERNAL_ENDPOINT` overrides it for special deployments. OSS stays private and instances only receive short-lived URLs; unpublished images fall back to public sources automatically. Configure lifecycle and capacity monitoring for the actual image count, because the full SWE-bench image set reaches 1TB-scale storage.
 
+## Runtime CLI artifact cache
+
+CLI-generated asset sources install their CLI from private OSS instead of reaching a GitHub release from every case. The artifact manifest lives in the GitHub Secret `RUNTIME_ARTIFACTS`:
+
+```json
+[{"filename":"codespec-1.3.1.tgz","sha256":"<sha256>","url":"https://github.com/.../codespec-1.3.1.tgz"}]
+```
+
+The `runner-cache` deploy job caches it by sha256 at `runtime-artifacts/<sha256>/<filename>`; the API issues an internal presigned URL for install tasks, and an external fixed runner uses the public fallback in the same response. The asset source install command references `$ASSET_ARTIFACT_DIR`:
+
+```sh
+npm install -g "$ASSET_ARTIFACT_DIR/codespec-1.3.1.tgz"
+```
+
+The runner verifies sha256 and mounts the directory read-only; a transient install failure retries at most three times (5s/15s backoff, 180 seconds each; `REAL_TASK_ASSET_INSTALL_TIMEOUT_MS` overrides the per-attempt cap) while deterministic errors fail immediately. Run `python scripts/cache-runtime-artifacts.py` to warm or verify objects separately (it uses the same `S3_*` environment as the API). Bump the CLI version or filename on updates and never overwrite an old key.
+
 ## Automatic dataset image preparation worker
 
 A background worker fills missing image tarballs with a dedicated Docker-in-Docker daemon and never mounts the host Docker socket. The deploy script starts or updates `image-prep` when the data disk has at least `DATASET_IMAGE_PREP_MIN_FREE_BYTES` free and skips the update while an image is actively claimed, so a deploy cannot interrupt a pull or upload. A first deployment or manual troubleshooting can still start it explicitly:

@@ -9,6 +9,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { spawnSync } from "node:child_process";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { gzipSync } from "node:zlib";
@@ -113,11 +114,13 @@ function writeFrozenBundle(dir) {
 
 /**
  * Fake `docker` binary that records every invocation (one line per call).
- * It simulates the three things the assertions need:
+ * It simulates the things the assertions need:
  * - a setup command writing `.claude` in the bind-mounted workspace
- *   (`FAKE_WRITE_COMMAND`), and
- * - the agent seeing (and recording) the workspace exactly when it starts.
- * `FAKE_FAIL_COMMAND` makes the matching command exit non-zero.
+ *   (`FAKE_WRITE_COMMAND`),
+ * - the agent seeing (and recording) the workspace exactly when it starts,
+ * - a failing install command, optionally only for its first N calls
+ *   (`FAKE_FAIL_COMMAND` + `FAKE_FAIL_TIMES` + `FAKE_FAIL_STDERR`), and
+ * - the read-only `:/asset-artifacts` mount and its contents.
  */
 function installFakeBin() {
   const dir = mkdtempSync(join(tmpdir(), "fake-docker-runtime-setup-"));
@@ -147,12 +150,32 @@ if [ -n "\${FAKE_INIT_COMMAND:-}" ]; then
       ;;
   esac
 fi
+if [ -n "\${FAKE_INSTALL_COMMAND:-}" ]; then
+  case "$*" in
+    *"$FAKE_INSTALL_COMMAND"*)
+      artifact_dir=""
+      if [ -f "$dir/artifacts" ]; then artifact_dir="$(cat "$dir/artifacts")"; fi
+      printf 'install-artifacts:%s\\n' "$(ls "$artifact_dir" 2>/dev/null | tr '\\n' ',' || true)" \\
+        >> "\${FAKE_DOCKER_LOG}"
+      ;;
+  esac
+fi
 case "$*" in
   "create "*) echo fake-container; exit 0 ;;
 esac
 if [ -n "\${FAKE_FAIL_COMMAND:-}" ]; then
   case "$*" in
-    *"$FAKE_FAIL_COMMAND"*) echo "simulated setup failure" >&2; exit 1 ;;
+    *"$FAKE_FAIL_COMMAND"*)
+      count=1
+      if [ -n "\${FAKE_FAIL_FILE:-}" ]; then
+        if [ -f "$FAKE_FAIL_FILE" ]; then count=$(( $(cat "$FAKE_FAIL_FILE") + 1 )); fi
+        printf '%s' "$count" > "$FAKE_FAIL_FILE"
+      fi
+      if [ -z "\${FAKE_FAIL_TIMES:-}" ] || [ "$count" -le "$FAKE_FAIL_TIMES" ]; then
+        printf '%s\\n' "\${FAKE_FAIL_STDERR:-simulated setup failure}" >&2
+        exit 1
+      fi
+      ;;
   esac
 fi
 case "$*" in
@@ -177,6 +200,8 @@ for arg in "$@"; do
   if [ "$prev" = "-v" ]; then
     case "$arg" in
       *:/testbed) host="\${arg%:/testbed}" ;;
+      *:/asset-artifacts:ro) printf '%s' "\${arg%:/asset-artifacts:ro}" > "$dir/artifacts" ;;
+      *:/asset-artifacts) printf '%s' "\${arg%:/asset-artifacts}" > "$dir/artifacts" ;;
     esac
   fi
   prev="$arg"
@@ -214,6 +239,9 @@ function runCase(ctx, fakeBin, logPath, env = {}) {
     RUNNER_TASK_TOKEN: ctx.token,
     RUNNER_TASK_SECRET: taskSecret,
     RUNNER_HEARTBEAT_DISABLE: "1",
+    // Issue #446: retries are exercised end to end; keep the backoff out of
+    // the test runtime (the production default stays 5s/15s).
+    REAL_TASK_ASSET_RETRY_BACKOFF_MS: "0",
     PATH: `${fakeBin}:${process.env.PATH}`,
     FAKE_DOCKER_LOG: logPath,
     ...env,
@@ -491,6 +519,16 @@ test("the egress proxy env reaches the asset install and the agent exec", async 
   // payload rather than hard-coded.
   tasks.model.anthropic_base_url = "http://model-gateway.vpc:8000/model-gateway/anthropic";
   tasks.asset_snapshot.bundle_url = "https://bucket.oss-cn-hangzhou.aliyuncs.com/asset-bundle.json.gz";
+  // Issue #446: the install command and the runner's own fetch must bypass the
+  // GitHub-only proxy for both the internal and public OSS hosts.
+  tasks.asset_snapshot.runtime_artifacts = [
+    {
+      filename: "codespec-1.3.1.tgz",
+      sha256: "a".repeat(64),
+      url: "https://bucket.oss-cn-hangzhou-internal.aliyuncs.com/runtime-artifacts/codespec.tgz",
+      public_url: "https://bucket.oss-cn-hangzhou.aliyuncs.com/runtime-artifacts/codespec.tgz",
+    },
+  ];
   const ctx = await createScenario({
     cases,
     behavior: { tasks, modelToken: "model-token-test" },
@@ -522,6 +560,7 @@ test("the egress proxy env reaches the asset install and the agent exec", async 
         "registry.npmjs.org",
         "model-gateway.vpc",
         "bucket.oss-cn-hangzhou.aliyuncs.com",
+        "bucket.oss-cn-hangzhou-internal.aliyuncs.com",
       ]) {
         assert.ok(noProxy.has(host), `NO_PROXY is missing ${host}: ${line}`);
       }
@@ -718,6 +757,279 @@ test("source mode rebuilds .claude from the pinned archive and skips the frozen 
     );
     assert.ok(traceObject, "source build record missing from trace manifest");
     assert.ok(Number(traceObject.size) > 0, "source build record is empty");
+  } finally {
+    rmSync(fakeBin, { recursive: true, force: true });
+    await ctx.close();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Issue #446: bounded install retry + OSS-cached runtime artifacts
+// ---------------------------------------------------------------------------
+
+const TRANSIENT_INSTALL_STDERR =
+  "npm error code E503\nnpm error 503 Service Unavailable - GET https://release-assets.githubusercontent.com/codespec-1.3.1.tgz";
+const ARTIFACT_NAME = "codespec-1.3.1.tgz";
+const ARTIFACT_BYTES = Buffer.from("codespec-tarball-bytes");
+const ARTIFACT_DIGEST = createHash("sha256").update(ARTIFACT_BYTES).digest("hex");
+const ARTIFACT_INSTALL =
+  'npm install --prefix "$HOME" --no-audit --no-fund "$ASSET_ARTIFACT_DIR/codespec-1.3.1.tgz"';
+
+function startArtifactServer() {
+  const server = createServer((request, response) => {
+    if (request.url?.startsWith(`/${ARTIFACT_NAME}`)) {
+      response.writeHead(200, { "content-type": "application/octet-stream" });
+      response.end(ARTIFACT_BYTES);
+      return;
+    }
+    response.writeHead(404);
+    response.end("missing");
+  });
+  return new Promise((resolve) => {
+    server.listen(0, "127.0.0.1", () => {
+      resolve({
+        url: `http://127.0.0.1:${server.address().port}/${ARTIFACT_NAME}`,
+        close: () => new Promise((done) => server.close(done)),
+      });
+    });
+  });
+}
+
+function artifactDescriptor(url) {
+  return [{ filename: ARTIFACT_NAME, sha256: ARTIFACT_DIGEST, url }];
+}
+
+test("a transient install failure is retried inside the case and recovers", async () => {
+  const fakeBin = installFakeBin();
+  const logPath = join(fakeBin, "docker.log");
+  const failFile = join(fakeBin, "fail-count");
+  const ctx = await createScenario({
+    cases,
+    behavior: {
+      tasks: tasksPayload({ runtimeSetup: { install_command: INSTALL_COMMAND, init_command: INIT_COMMAND } }),
+      modelToken: "model-token-test",
+    },
+  });
+  try {
+    const result = await runCase(ctx, fakeBin, logPath, {
+      FAKE_FAIL_COMMAND: INSTALL_COMMAND,
+      FAKE_FAIL_TIMES: "2",
+      FAKE_FAIL_FILE: failFile,
+      FAKE_FAIL_STDERR: TRANSIENT_INSTALL_STDERR,
+    });
+    assert.equal(result.code, 0, result.stderr);
+
+    const lines = invocations(logPath);
+    const installs = lines.filter((line) => line.includes(INSTALL_COMMAND));
+    assert.equal(installs.length, 3, `expected three install attempts\n${lines.join("\n")}`);
+    const cleanups = lines.filter((line) => line.includes("pkill -9"));
+    assert.equal(cleanups.length, 2, "each retry must clean residual npm processes");
+    // Cleanup happens between attempts, before the successful install.
+    const firstInstall = lines.findIndex((line) => line.includes(INSTALL_COMMAND));
+    const firstCleanup = lines.findIndex((line) => line.includes("pkill -9"));
+    assert.ok(firstInstall < firstCleanup, "cleanup must follow the failed attempt");
+    assert.ok(lines.some((line) => line.includes("claude-code-smoke.mjs")), "the agent must run after recovery");
+
+    const recovered = stderrEvents(result).find((event) => event.status === "asset_install_recovered");
+    assert.ok(recovered, `missing recovered-retry signal\n${result.stderr}`);
+    assert.equal(recovered.attempts, 3);
+    assert.equal(recovered.transient_failures, 2);
+
+    const completed = requestsFor(ctx, "completed");
+    assert.equal(completed.length, 1);
+    assert.equal(completed[0].body.execution_status, "succeeded");
+  } finally {
+    rmSync(fakeBin, { recursive: true, force: true });
+    await ctx.close();
+  }
+});
+
+test("a timeout cleans the container before retrying", async () => {
+  const fakeBin = installFakeBin();
+  const logPath = join(fakeBin, "docker.log");
+  const failFile = join(fakeBin, "fail-count");
+  const ctx = await createScenario({
+    cases,
+    behavior: {
+      tasks: tasksPayload({ runtimeSetup: { install_command: INSTALL_COMMAND, init_command: INIT_COMMAND } }),
+      modelToken: "model-token-test",
+    },
+  });
+  try {
+    const result = await runCase(ctx, fakeBin, logPath, {
+      FAKE_FAIL_COMMAND: INSTALL_COMMAND,
+      FAKE_FAIL_TIMES: "1",
+      FAKE_FAIL_FILE: failFile,
+      FAKE_FAIL_STDERR: "资产 install 执行失败：docker 执行失败：spawnSync docker ETIMEDOUT",
+    });
+    assert.equal(result.code, 0, result.stderr);
+
+    const lines = invocations(logPath);
+    assert.equal(lines.filter((line) => line.includes(INSTALL_COMMAND)).length, 2);
+    assert.equal(lines.filter((line) => line.includes("pkill -9")).length, 1);
+    assert.ok(lines.some((line) => line.includes("claude-code-smoke.mjs")));
+  } finally {
+    rmSync(fakeBin, { recursive: true, force: true });
+    await ctx.close();
+  }
+});
+
+test("exhausted transient install attempts report a retryable transient code", async () => {
+  const fakeBin = installFakeBin();
+  const logPath = join(fakeBin, "docker.log");
+  const failFile = join(fakeBin, "fail-count");
+  const archive = writeSourceArchive(fakeBin, {
+    "package.json": '{"name":"codespec","version":"1.3.1"}',
+  });
+  const ctx = await createScenario({
+    cases,
+    behavior: {
+      tasks: tasksPayload({
+        runtimeSetup: { install_command: SOURCE_INSTALL, init_command: SOURCE_INIT },
+        assetSnapshot: {
+          snapshot_id: "snap-source-retry",
+          asset_count: 0,
+          source_mode: true,
+          repo_url: "https://github.com/chenmr0/OpenSpec-cn",
+          resolved_commit: "a".repeat(40),
+          source_archive_url: `file://${archive.archivePath}`,
+          source_archive_digest: archive.digest,
+          source_archive_size: archive.size,
+          assets: [],
+        },
+      }),
+      modelToken: "model-token-test",
+      uploadUrls: true,
+    },
+  });
+  try {
+    const result = await runCase(ctx, fakeBin, logPath, {
+      FAKE_FAIL_COMMAND: SOURCE_INSTALL,
+      FAKE_FAIL_TIMES: "3",
+      FAKE_FAIL_FILE: failFile,
+      FAKE_FAIL_STDERR: TRANSIENT_INSTALL_STDERR,
+      RUNNER_PRESIGN_UPLOADS: "1",
+    });
+    assert.equal(result.code, 0, result.stderr);
+
+    const lines = invocations(logPath);
+    assert.equal(lines.filter((line) => line.includes(SOURCE_INSTALL)).length, 3);
+    assert.equal(lines.filter((line) => line.includes("pkill -9")).length, 2);
+    assert.ok(!lines.some((line) => line.includes(SOURCE_INIT)), "init must not run after a failed install");
+    assert.ok(!lines.some((line) => line.includes("claude-code-smoke.mjs")), "the agent must not run");
+
+    const completed = requestsFor(ctx, "completed");
+    assert.equal(completed.length, 1);
+    assert.equal(completed[0].body.execution_status, "failed");
+    const failure = completed[0].body.failure;
+    assert.equal(failure.code, "asset_source_install_transient");
+    assert.equal(failure.retryable, true);
+    assert.match(failure.message, /第 1 次/);
+    assert.match(failure.message, /第 3 次/);
+
+    const score = JSON.parse(ctx.platform.objects.get(completed[0].body.score_manifest.object_key).toString("utf8"));
+    assert.equal(score["case-real"].error, "asset_source_install_transient");
+    assert.match(score["case-real"].message, /第 1 次/);
+    assert.match(score["case-real"].message, /第 2 次/);
+    assert.match(score["case-real"].message, /第 3 次/);
+  } finally {
+    rmSync(fakeBin, { recursive: true, force: true });
+    await ctx.close();
+  }
+});
+
+test("a deterministic install failure fails on the first attempt", async () => {
+  const fakeBin = installFakeBin();
+  const logPath = join(fakeBin, "docker.log");
+  const ctx = await createScenario({
+    cases,
+    behavior: {
+      tasks: tasksPayload({ runtimeSetup: { install_command: INSTALL_COMMAND, init_command: INIT_COMMAND } }),
+      modelToken: "model-token-test",
+    },
+  });
+  try {
+    const result = await runCase(ctx, fakeBin, logPath, {
+      FAKE_FAIL_COMMAND: INSTALL_COMMAND,
+      FAKE_FAIL_STDERR: "npm error code E404\nnpm error 404 Not Found",
+    });
+    assert.equal(result.code, 0, result.stderr);
+
+    const lines = invocations(logPath);
+    assert.equal(lines.filter((line) => line.includes(INSTALL_COMMAND)).length, 1);
+    assert.equal(lines.filter((line) => line.includes("pkill -9")).length, 0);
+
+    const completed = requestsFor(ctx, "completed");
+    assert.equal(completed[0].body.failure.code, "asset_runtime_setup_failed");
+    assert.equal(completed[0].body.failure.retryable, false);
+    assert.doesNotMatch(completed[0].body.failure.message, /连续/);
+  } finally {
+    rmSync(fakeBin, { recursive: true, force: true });
+    await ctx.close();
+  }
+});
+
+test("runtime artifacts are downloaded, mounted and exported to the install command", async () => {
+  const fakeBin = installFakeBin();
+  const logPath = join(fakeBin, "docker.log");
+  const server = await startArtifactServer();
+  const ctx = await createScenario({
+    cases,
+    behavior: {
+      tasks: tasksPayload({
+        runtimeSetup: { install_command: ARTIFACT_INSTALL, init_command: INIT_COMMAND },
+        assetSnapshot: { runtime_artifacts: artifactDescriptor(server.url) },
+      }),
+      modelToken: "model-token-test",
+    },
+  });
+  try {
+    const result = await runCase(ctx, fakeBin, logPath, { FAKE_INSTALL_COMMAND: ARTIFACT_INSTALL });
+    assert.equal(result.code, 0, result.stderr);
+
+    const lines = invocations(logPath);
+    const run = lines.find((line) => line.includes("-d --name"));
+    assert.ok(run.includes(":/asset-artifacts:ro"), `missing read-only artifact mount\n${run}`);
+    const install = lines.find((line) => line.includes(ARTIFACT_INSTALL));
+    assert.ok(install.includes("-e ASSET_ARTIFACT_DIR=/asset-artifacts"), install);
+    assert.ok(install.includes("-e NPM_CONFIG_FETCH_TIMEOUT=60000"), install);
+    assert.ok(
+      lines.includes(`install-artifacts:${ARTIFACT_NAME},`),
+      `install did not see the artifact\n${lines.join("\n")}`,
+    );
+    assert.ok(
+      stderrEvents(result).some(
+        (event) => event.status === "asset_artifacts_ready" && event.files?.[0]?.filename === ARTIFACT_NAME,
+      ),
+      `missing asset_artifacts_ready\n${result.stderr}`,
+    );
+    const completed = requestsFor(ctx, "completed");
+    assert.equal(completed[0].body.execution_status, "succeeded");
+  } finally {
+    await server.close();
+    rmSync(fakeBin, { recursive: true, force: true });
+    await ctx.close();
+  }
+});
+
+test("an install command referencing the artifact dir without artifacts fails fast", async () => {
+  const fakeBin = installFakeBin();
+  const logPath = join(fakeBin, "docker.log");
+  const ctx = await createScenario({
+    cases,
+    behavior: {
+      tasks: tasksPayload({ runtimeSetup: { install_command: ARTIFACT_INSTALL, init_command: INIT_COMMAND } }),
+      modelToken: "model-token-test",
+    },
+  });
+  try {
+    const result = await runCase(ctx, fakeBin, logPath);
+    assert.equal(result.code, 0, result.stderr);
+    const lines = invocations(logPath);
+    assert.ok(!lines.some((line) => line.includes("-d --name")), "the container must not start");
+    const completed = requestsFor(ctx, "completed");
+    assert.equal(completed[0].body.failure.code, "asset_source_install_failed");
+    assert.match(completed[0].body.failure.message, /ASSET_ARTIFACT_DIR/);
   } finally {
     rmSync(fakeBin, { recursive: true, force: true });
     await ctx.close();

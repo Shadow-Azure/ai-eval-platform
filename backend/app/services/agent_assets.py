@@ -46,6 +46,7 @@ from ..models import AgentAsset, AgentAssetSnapshot, AgentAssetSource, Credentia
 from ..runtimes.base import AssetSnapshot
 from ..runtimes.claude_code import ClaudeCodeAdapter, get_runtime_adapter
 from ..secrets import SecretBoxError, get_secret_box, mask_secret
+from .asset_artifacts import RuntimeArtifactError, presign_runtime_artifacts
 from .git_client import GitHubClient, TreeEntry, parse_repo_url
 from .object_store import ObjectStore, ObjectStoreError
 
@@ -2374,13 +2375,31 @@ def source_credential_mask(session: Session, source: AgentAssetSource) -> str | 
 
 
 def task_asset_payload(asset_snapshot: dict[str, Any] | None, settings: Settings) -> dict[str, Any]:
-    """Add a short-lived presigned bundle URL to the frozen snapshot metadata."""
+    """Add short-lived presigned URLs to the frozen snapshot metadata."""
 
     payload = dict(asset_snapshot or {})
     # M8-10: an older run row may predate runtime_setup; keep the key stable so
     # the runner can always check a single field before executing prerequisites.
     payload.setdefault("runtime_setup", {})
     payload.setdefault("source_mode", False)
+    # M8 (#446): CLI install commands can reference $ASSET_ARTIFACT_DIR. The
+    # artifact list is platform-wide (the operator publishes immutable objects
+    # through RUNTIME_ARTIFACTS), so only a task that actually runs an install
+    # command needs the presigned descriptors. A source-mode install always
+    # has one; the frozen-only path may carry the legacy field.
+    install_command = str(
+        (payload.get("runtime_setup") or {}).get("install_command")
+        or (payload.get("runtime_prerequisites") or {}).get("install_command")
+        or ""
+    ).strip()
+    if install_command:
+        try:
+            artifacts = presign_runtime_artifacts(settings)
+        except RuntimeArtifactError as error:
+            payload["runtime_artifacts_error"] = str(error)
+        else:
+            if artifacts:
+                payload["runtime_artifacts"] = artifacts
     key = payload.get("bundle_key")
     source_key = payload.get("source_archive_key")
     if not key and not source_key:

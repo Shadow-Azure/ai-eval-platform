@@ -7,6 +7,16 @@ import { join, resolve } from "node:path";
 
 import { materializeSnapshot } from "../lib/asset-bundle.mjs";
 import {
+  assetInstallAttempts,
+  assetInstallTimeoutMs,
+  runAssetInstallWithRetry,
+} from "../lib/asset-install-retry.mjs";
+import {
+  ASSET_ARTIFACT_DIR,
+  fetchRuntimeArtifacts,
+  installReferencesArtifacts,
+} from "../lib/runtime-artifacts.mjs";
+import {
   downloadSourceArchive,
   extractSourceArchive,
   injectSourceAssets,
@@ -320,9 +330,20 @@ function egressNoProxy(task, callbackBaseUrl) {
     task?.model?.openai_base_url,
     callbackBaseUrl,
     task?.asset_snapshot?.bundle_url,
+    task?.asset_snapshot?.source_archive_url,
   ]) {
     const host = hostnameOf(candidate);
     if (host) hosts.add(host);
+  }
+  // M8 (#446): the install command may still fetch the artifact directly (for
+  // example as a fallback), and the runner itself downloads into the container
+  // mount. Both the internal and public OSS hosts must bypass the GitHub-only
+  // Squid, otherwise the presigned GET is denied.
+  for (const artifact of task?.asset_snapshot?.runtime_artifacts ?? []) {
+    for (const candidate of [artifact?.url, artifact?.public_url]) {
+      const host = hostnameOf(candidate);
+      if (host) hosts.add(host);
+    }
   }
   return [...hosts].join(",");
 }
@@ -384,10 +405,31 @@ function runtimeSetupFromSnapshot(assetSnapshot) {
  * fixed PATH prefix is added so node/npm from the runtime install are visible.
  * M8-14 appends the proxy env flags after the existing exec options; an unset
  * proxy leaves the argument list unchanged.
+ *
+ * Issue #446: the install phase additionally receives the read-only artifact
+ * mount (`ASSET_ARTIFACT_DIR`) and npm fast-fail settings, so a hung download
+ * fails in ~60s instead of occupying the whole setup budget. The retry loop
+ * passes a shorter per-attempt timeout; `init` keeps the full budget.
  */
+const NPM_FAST_FAIL_ENV = [
+  "NPM_CONFIG_FETCH_TIMEOUT=60000",
+  "NPM_CONFIG_FETCH_RETRIES=2",
+  "NPM_CONFIG_FETCH_RETRY_MINTIMEOUT=5000",
+  "NPM_CONFIG_FETCH_RETRY_MAXTIMEOUT=20000",
+];
+
 function runAssetCommand(
   agentName,
-  { command, cwd, phase, errorCode, egressArgs = [], sourceCli = false },
+  {
+    command,
+    cwd,
+    phase,
+    errorCode,
+    egressArgs = [],
+    sourceCli = false,
+    artifactDir = false,
+    timeoutMs = RUNTIME_SETUP_TIMEOUT_MS,
+  },
 ) {
   const path = sourceCli ? `${SOURCE_CLI_PATH}:${RUNTIME_SETUP_PATH}` : RUNTIME_SETUP_PATH;
   const script = [
@@ -395,18 +437,20 @@ function runAssetCommand(
     "export ASSET_SOURCE_ROOT=/asset-source",
     command,
   ].join("\n");
-  const args = [
-    "exec", "-u", "eval", "-e", "HOME=/home/eval", "-w", cwd,
-    ...egressArgs,
-    agentName, "bash", "-lc", script,
-  ];
+  const args = ["exec", "-u", "eval", "-e", "HOME=/home/eval", "-w", cwd];
+  if (artifactDir) args.push("-e", `ASSET_ARTIFACT_DIR=${ASSET_ARTIFACT_DIR}`);
+  if (phase === "install") {
+    for (const value of NPM_FAST_FAIL_ENV) args.push("-e", value);
+  }
+  args.push(...egressArgs, agentName, "bash", "-lc", script);
   let result;
   try {
-    result = dockerRun(args, { allowFailure: true, timeout: RUNTIME_SETUP_TIMEOUT_MS });
+    result = dockerRun(args, { allowFailure: true, timeout: timeoutMs });
   } catch (error) {
     throw Object.assign(new Error(`资产 ${phase} 执行失败：${error.message}`), {
       code: errorCode,
       phase,
+      setupStderr: String(error.message ?? error),
     });
   }
   const output = [result.stdout || "", result.stderr || ""]
@@ -421,13 +465,67 @@ function runAssetCommand(
   return output;
 }
 
-function runAssetRuntimeSetup(agentName, { install }, egressArgs = []) {
-  return runAssetCommand(agentName, {
+/**
+ * Kill residual npm/curl processes from a timed-out install before retrying.
+ *
+ * `spawnSync` only ends the local docker client; the npm child inside the
+ * container can keep the install directory and npm cache busy. The next
+ * attempt must not race it, and the cleanup itself must never fail the case.
+ */
+function cleanupAssetInstall(agentName) {
+  try {
+    dockerRun(
+      [
+        "exec",
+        "-u",
+        "root",
+        agentName,
+        "sh",
+        "-lc",
+        "pkill -9 -f '[n]pm-cli|[n]pm (ci|install)|[c]url .*runtime-artifacts' >/dev/null 2>&1 || true",
+      ],
+      { allowFailure: true, timeout: 30_000 },
+    );
+  } catch (error) {
+    console.error(`资产 install 残留进程清理失败：${error.message}`);
+  }
+}
+
+/** Run one install command with the bounded retry from issue #446. */
+async function runAssetInstall(agentName, options) {
+  const install = await runAssetInstallWithRetry({
+    runAttempt: () =>
+      runAssetCommand(agentName, {
+        ...options,
+        timeoutMs: assetInstallTimeoutMs(),
+      }),
+    cleanup: () => cleanupAssetInstall(agentName),
+    sourceCli: options.sourceCli === true,
+    attempts: assetInstallAttempts(),
+    phase: "install",
+  });
+  if (install.attempts > 1) {
+    // A recovered retry is not a failure, but operators need the signal that
+    // the download window was flaky. Never include the command or URLs.
+    console.error(
+      JSON.stringify({
+        status: "asset_install_recovered",
+        attempts: install.attempts,
+        transient_failures: install.transientFailures,
+      }),
+    );
+  }
+  return install.output;
+}
+
+function runAssetRuntimeSetup(agentName, { install }, egressArgs = [], options = {}) {
+  return runAssetInstall(agentName, {
     command: install,
     cwd: "/testbed",
     phase: "install",
     errorCode: "asset_runtime_setup_failed",
     egressArgs,
+    ...options,
   });
 }
 
@@ -458,6 +556,9 @@ async function realCase(
   // Declared outside the try so the cleanup branch can remove the M8-22
   // checkout even when extraction fails part-way through.
   let sourceDir = null;
+  // Issue #446: host-side runtime artifact cache mounted read-only at
+  // /asset-artifacts for the install command.
+  let artifactDir = null;
   try {
     if (!task.repo || !task.base_commit) throw new Error("真实用例缺少 repo/base_commit");
     if (!task.prompt) throw new Error("真实用例缺少 problem_statement");
@@ -558,7 +659,7 @@ async function realCase(
     const failCase = (
       code,
       message,
-      { phase = null, diagnostic = "asset-source-failure.json", extra = {} } = {},
+      { phase = null, diagnostic = "asset-source-failure.json", extra = {}, retryable = false } = {},
     ) => {
       console.error(message);
       writeDiagnostic(
@@ -566,8 +667,8 @@ async function realCase(
         diagnostic,
         `${JSON.stringify({ type: "trace.failed", code, phase, message, ...extra })}\n`,
       );
-      console.error(JSON.stringify({ status: "case_failed", error_code: code, phase }));
-      const failure = buildFailureDetail({ code, message, phase, retryable: false });
+      console.error(JSON.stringify({ status: "case_failed", error_code: code, phase, retryable }));
+      const failure = buildFailureDetail({ code, message, phase, retryable });
       return {
         score: {
           [task.case_key]: {
@@ -684,12 +785,61 @@ async function realCase(
         );
       }
     }
+    const runtimeSetup = runtimeSetupFromSnapshot(task.asset_snapshot);
+    // Issue #446: when the install command references $ASSET_ARTIFACT_DIR the
+    // platform has already mirrored the tarball into OSS and presigned one
+    // short-lived URL per case. Download and verify it on the runner host,
+    // then mount it read-only so the container never touches GitHub releases.
+    let artifactFiles = [];
+    let artifactArgs = [];
+    if (runtimeSetup?.install && installReferencesArtifacts(runtimeSetup.install)) {
+      const artifacts = Array.isArray(task.asset_snapshot?.runtime_artifacts)
+        ? task.asset_snapshot.runtime_artifacts
+        : [];
+      if (artifacts.length === 0) {
+        const configError = task.asset_snapshot?.runtime_artifacts_error
+          ? `：${String(task.asset_snapshot.runtime_artifacts_error).slice(0, 200)}`
+          : "";
+        return failCase(
+          "asset_source_install_failed",
+          `安装命令引用 ASSET_ARTIFACT_DIR，但任务没有运行时制品（检查 RUNTIME_ARTIFACTS 与对象存储配置）${configError}`,
+          { phase: "install" },
+        );
+      }
+      artifactDir = mkdtempSync(join(tmpdir(), "eval-artifacts-"));
+      try {
+        artifactFiles = await fetchRuntimeArtifacts(artifacts, { destination: artifactDir });
+      } catch (error) {
+        return failCase(
+          error.code || "asset_artifact_unavailable",
+          `运行时制品准备失败：${error.message}`,
+          {
+            phase: "install",
+            retryable: true,
+            diagnostic: "asset-artifact-failure.json",
+          },
+        );
+      }
+      artifactArgs = ["-v", `${artifactDir}:${ASSET_ARTIFACT_DIR}:ro`];
+      console.error(
+        JSON.stringify({
+          status: "asset_artifacts_ready",
+          case_run_id: item.case_run_id,
+          files: artifactFiles.map((file) => ({
+            filename: file.filename,
+            size: file.size,
+            source: file.source,
+          })),
+        }),
+      );
+    }
     try {
       const runArgs = [
         "run", "-d", "--name", agentName, "--network", "host",
         "-v", `${workdir}:/testbed`, "-v", `${runnerRoot}:/runner:ro`,
       ];
       if (sourceRoot) runArgs.push("-v", `${sourceRoot}:/asset-source`);
+      runArgs.push(...artifactArgs);
       runArgs.push(resolvedEnvironmentImage, "tail", "-f", "/dev/null");
       dockerRun(runArgs);
       // The dataset image is fixed; the generic agent runtime is installed
@@ -708,7 +858,6 @@ async function realCase(
         ],
         { timeout: 60_000 },
       );
-      const runtimeSetup = runtimeSetupFromSnapshot(task.asset_snapshot);
       if (sourceMode) {
         // M8-22: build the CLI from the selected ref, regenerate `.claude` in
         // the evaluation workspace, and materialize the repository's selected
@@ -723,13 +872,14 @@ async function realCase(
         let installLog = "";
         let initLog = "";
         try {
-          installLog = runAssetCommand(agentName, {
+          installLog = await runAssetInstall(agentName, {
             command: runtimeSetup.install,
             cwd: "/asset-source",
             phase: "install",
             errorCode: "asset_source_install_failed",
             egressArgs,
             sourceCli: true,
+            artifactDir: artifactFiles.length > 0,
           });
           initLog = runAssetCommand(agentName, {
             command: runtimeSetup.init,
@@ -745,7 +895,8 @@ async function realCase(
             `按所选版本构建资产失败：${error.message}`,
             {
               phase: error.phase ?? null,
-              extra: { stderr: (error.setupStderr || "").slice(-4000) },
+              retryable: error.retryable === true,
+              extra: { stderr: (error.setupStderr || "").slice(-8000) },
             },
           );
         }
@@ -817,10 +968,18 @@ async function realCase(
         // `.claude` as `eval` and collide with the host-side materialization.
         if (runtimeSetup) {
           try {
-            runAssetRuntimeSetup(agentName, runtimeSetup, egressArgs);
+            await runAssetRuntimeSetup(agentName, runtimeSetup, egressArgs, {
+              artifactDir: artifactFiles.length > 0,
+            });
           } catch (error) {
             const code = error.code || "asset_runtime_setup_failed";
             const message = `资产运行时前置失败：${error.message}`;
+            const failure = buildFailureDetail({
+              code,
+              message,
+              phase: error.phase ?? "install",
+              retryable: error.retryable === true,
+            });
             console.error(message);
             writeDiagnostic(
               join(workdir, "trace"),
@@ -838,6 +997,7 @@ async function realCase(
                 status: "runtime_setup_failed",
                 error_code: code,
                 phase: error.phase ?? null,
+                retryable: failure.retryable,
               }),
             );
             return {
@@ -846,6 +1006,7 @@ async function realCase(
                   resolved: false,
                   error: code,
                   message,
+                  failure,
                   tests_status: {
                     FAIL_TO_PASS: { success: [], failure: [] },
                     PASS_TO_PASS: { success: [], failure: [] },
@@ -853,6 +1014,7 @@ async function realCase(
                 },
               },
               traceBundle: collectCapture(),
+              failure,
               executionStatus: "failed",
               resultStatus: "not_scored",
               durationMs: Date.now() - startedAt,
@@ -864,6 +1026,7 @@ async function realCase(
               snapshot_id: task.asset_snapshot?.snapshot_id,
               install: true,
               init: false,
+              artifacts: artifactFiles.length,
             }),
           );
         }
@@ -1114,6 +1277,13 @@ async function realCase(
         rmSync(sourceDir, { recursive: true, force: true });
       } catch (error) {
         console.error(`source checkout cleanup failed: ${error.message}`);
+      }
+    }
+    if (artifactDir) {
+      try {
+        rmSync(artifactDir, { recursive: true, force: true });
+      } catch (error) {
+        console.error(`runtime artifact cleanup failed: ${error.message}`);
       }
     }
     try {
