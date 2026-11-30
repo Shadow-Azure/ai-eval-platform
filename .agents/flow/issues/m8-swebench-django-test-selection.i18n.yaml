@@ -1,0 +1,5 @@
+# 双语配对一致性记录（docs/i18n/README.md）：两侧在最后一次确认一致状态下的
+# git blob hash。两种语言同等权威；编辑任一侧后带上另一侧，然后重录：
+#   pnpm run record:i18n -- .agents/flow/issues/m8-swebench-django-test-selection.md
+m8-swebench-django-test-selection.md: 9e3119852746c7c7433dc40d58d14f0f88918785
+m8-swebench-django-test-selection.en.md: 69d39dfbb2c033e002f2b06d7d7d76884b7a1113
