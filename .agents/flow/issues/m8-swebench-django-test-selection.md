@@ -9,6 +9,7 @@ priority: P2
 status: in-progress
 scope:
   - .agents/flow/issues/m8-swebench-django-test-selection.*
+  - .agents/flow/issues/m8-egress-proxy-empty-password.*
   - runner/adapters/datasets/swebench.mjs
   - runner/scripts/real-task.mjs
   - backend/app/services/evaluations.py

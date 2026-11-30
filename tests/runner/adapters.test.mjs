@@ -195,5 +195,6 @@ test("unparseable scoring output is a scoring failure, not a silent all-fail", (
       ),
     /scoring_failed/,
   );
+  assert.throws(() => adapter.parseReport(task, "", { exitCode: 4 }), /scoring_failed/);
   assert.throws(() => adapter.parseReport(task, ""), /scoring_failed/);
 });

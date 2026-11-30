@@ -172,6 +172,7 @@ function parseTestLog(task, output) {
 }
 
 export function parseReport(task, output, options = {}) {
+  const opts = typeof options === "number" ? { exitStatus: options } : (options || {});
   const expected = task.expected_metrics || {};
   const failToPass = expected.fail_to_pass || [];
   const passToPass = expected.pass_to_pass || [];
@@ -181,7 +182,7 @@ export function parseReport(task, output, options = {}) {
   // tests (the old Django bug: pytest treated unittest display names as file
   // paths). Surface it as a scoring failure instead of marking every expected
   // test as failed, which silently made every Django case unresolved.
-  const exitStatus = options.exitStatus ?? options.status;
+  const exitStatus = opts.exitStatus ?? opts.status ?? opts.exitCode;
   const commandFailed = !Number.isInteger(exitStatus) || exitStatus !== 0;
   if (failToPass.length + passToPass.length > 0 && statuses.size === 0 && commandFailed) {
     const tail = String(output || "")
