@@ -111,6 +111,21 @@ def test_ensure_runtime_artifact_refuses_a_digest_mismatch(asset_store) -> None:
     assert not asset_store.has(asset_artifacts.artifact_key(artifact.filename, artifact.sha256))
 
 
+def test_ensure_runtime_artifact_replaces_a_zero_byte_object(asset_store) -> None:
+    artifact = asset_artifacts.RuntimeArtifact(
+        filename="codespec-1.3.1.tgz", sha256=DIGEST, url=URL
+    )
+    key = asset_artifacts.artifact_key(artifact.filename, artifact.sha256)
+    asset_store.add(key, 0)
+    store = asset_artifacts.object_store_from_settings(get_settings())
+    assert store is not None
+    result = asset_artifacts.ensure_runtime_artifact(
+        store, artifact, downloader=lambda _url: PAYLOAD
+    )
+    assert result.uploaded is True
+    assert asset_store.bodies[f"/eval-artifacts/{key}"] == PAYLOAD
+
+
 def test_ensure_runtime_artifact_requires_an_upstream_url(asset_store) -> None:
     artifact = asset_artifacts.RuntimeArtifact(filename="codespec-1.3.1.tgz", sha256=DIGEST)
     store = asset_artifacts.object_store_from_settings(get_settings())

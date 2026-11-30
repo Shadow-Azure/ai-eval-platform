@@ -124,7 +124,7 @@ test("exhausted transient attempts carry every stderr and a retryable code", asy
       assert.match(error.message, /第 1 次/);
       assert.match(error.message, /第 2 次/);
       assert.match(error.message, /第 3 次/);
-      assert.match(error.setupStderr, /stderr-1/);
+      assert.match(error.setupStderr, /--- 第 1 次尝试 ---\nstderr-1/);
       assert.match(error.setupStderr, /stderr-2/);
       assert.match(error.setupStderr, /stderr-3/);
       return true;

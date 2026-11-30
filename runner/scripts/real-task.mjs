@@ -504,6 +504,17 @@ async function runAssetInstall(agentName, options) {
     attempts: assetInstallAttempts(),
     phase: "install",
   });
+  if (install.attempts > 1) {
+    // A recovered retry is not a failure, but operators need the signal that
+    // the download window was flaky. Never include the command or URLs.
+    console.error(
+      JSON.stringify({
+        status: "asset_install_recovered",
+        attempts: install.attempts,
+        transient_failures: install.transientFailures,
+      }),
+    );
+  }
   return install.output;
 }
 
@@ -786,9 +797,12 @@ async function realCase(
         ? task.asset_snapshot.runtime_artifacts
         : [];
       if (artifacts.length === 0) {
+        const configError = task.asset_snapshot?.runtime_artifacts_error
+          ? `：${String(task.asset_snapshot.runtime_artifacts_error).slice(0, 200)}`
+          : "";
         return failCase(
           "asset_source_install_failed",
-          "安装命令引用 ASSET_ARTIFACT_DIR，但任务没有运行时制品（检查 RUNTIME_ARTIFACTS）",
+          `安装命令引用 ASSET_ARTIFACT_DIR，但任务没有运行时制品（检查 RUNTIME_ARTIFACTS 与对象存储配置）${configError}`,
           { phase: "install" },
         );
       }

@@ -57,7 +57,7 @@ The `runner-cache` deploy job caches it by sha256 at `runtime-artifacts/<sha256>
 npm install -g "$ASSET_ARTIFACT_DIR/codespec-1.3.1.tgz"
 ```
 
-The runner verifies sha256 and mounts the directory read-only; a transient install failure retries at most three times (5s/15s backoff, 180 seconds each) while deterministic errors fail immediately. Run `python scripts/cache-runtime-artifacts.py` to warm or verify objects separately (it uses the same `S3_*` environment as the API). Bump the CLI version or filename on updates and never overwrite an old key.
+The runner verifies sha256 and mounts the directory read-only; a transient install failure retries at most three times (5s/15s backoff, 180 seconds each; `REAL_TASK_ASSET_INSTALL_TIMEOUT_MS` overrides the per-attempt cap) while deterministic errors fail immediately. Run `python scripts/cache-runtime-artifacts.py` to warm or verify objects separately (it uses the same `S3_*` environment as the API). Bump the CLI version or filename on updates and never overwrite an old key.
 
 ## Automatic dataset image preparation worker
 

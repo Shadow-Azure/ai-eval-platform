@@ -207,13 +207,16 @@ def ensure_runtime_artifact(
     key = artifact_key(artifact.filename, artifact.sha256, prefix=prefix)
     try:
         size = store.head_object(key)
-        return CachedRuntimeArtifact(
-            filename=artifact.filename,
-            sha256=artifact.sha256,
-            key=key,
-            size=size,
-            uploaded=False,
-        )
+        if size > 0:
+            return CachedRuntimeArtifact(
+                filename=artifact.filename,
+                sha256=artifact.sha256,
+                key=key,
+                size=size,
+                uploaded=False,
+            )
+        # A zero-byte object cannot be a valid artifact; replace it with a
+        # verified upload instead of trusting a truncated cache entry.
     except ObjectMissing:
         pass
     except ObjectStoreError as error:

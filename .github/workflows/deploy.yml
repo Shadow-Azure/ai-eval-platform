@@ -301,6 +301,12 @@ jobs:
               exit 1
               ;;
           esac
+          case "${RUNTIME_ARTIFACTS:-}" in
+            *$'\n'*|*$'\r'*)
+              echo "RUNTIME_ARTIFACTS must be a single line" >&2
+              exit 1
+              ;;
+          esac
           expected_hashes="$(
             for name in SECRET_BOX_KEY POSTGRES_PASSWORD AUTH_SESSION_SECRET GATEWAY_TOKEN_SECRET RUNNER_TASK_SECRET RUNNER_HEARTBEAT_TOKEN RUNNER_ADMIN_TOKEN; do
               value="${!name}"

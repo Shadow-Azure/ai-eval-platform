@@ -830,6 +830,11 @@ test("a transient install failure is retried inside the case and recovers", asyn
     assert.ok(firstInstall < firstCleanup, "cleanup must follow the failed attempt");
     assert.ok(lines.some((line) => line.includes("claude-code-smoke.mjs")), "the agent must run after recovery");
 
+    const recovered = stderrEvents(result).find((event) => event.status === "asset_install_recovered");
+    assert.ok(recovered, `missing recovered-retry signal\n${result.stderr}`);
+    assert.equal(recovered.attempts, 3);
+    assert.equal(recovered.transient_failures, 2);
+
     const completed = requestsFor(ctx, "completed");
     assert.equal(completed.length, 1);
     assert.equal(completed[0].body.execution_status, "succeeded");

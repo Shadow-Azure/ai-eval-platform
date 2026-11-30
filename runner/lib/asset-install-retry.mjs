@@ -119,10 +119,15 @@ function attemptSummary(error) {
 }
 
 function attemptStderr(error, attempt) {
-  const text = typeof error?.setupStderr === "string" && error.setupStderr.trim()
-    ? error.setupStderr
-    : String(error?.message ?? error ?? "");
-  return `--- 第 ${attempt} 次尝试 ---\n${oneLine(text, MAX_ATTEMPT_STDERR_CHARS)}`;
+  const text =
+    typeof error?.setupStderr === "string" && error.setupStderr.trim()
+      ? error.setupStderr
+      : String(error?.message ?? error ?? "");
+  const tail =
+    text.length > MAX_ATTEMPT_STDERR_CHARS
+      ? `…${text.slice(-(MAX_ATTEMPT_STDERR_CHARS - 1))}`
+      : text;
+  return `--- 第 ${attempt} 次尝试 ---\n${tail}`;
 }
 
 function buildFailureMessage(failures, totalAttempts) {

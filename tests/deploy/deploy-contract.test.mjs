@@ -377,6 +377,7 @@ test("deploy caches runtime CLI artifacts and passes the manifest to the api", (
     "the deploy job must read the runtime artifact manifest from Secrets",
   );
   assert.ok(workflow.includes("printf 'RUNTIME_ARTIFACTS=%s\\n'"), "the managed env must carry the manifest");
+  assert.ok(workflow.includes("RUNTIME_ARTIFACTS must be a single line"), "the deploy must reject a multi-line manifest");
   assert.ok(writer.includes("|RUNTIME_ARTIFACTS|"), "the env writer must replace an old manifest");
   assert.ok(
     compose.includes("RUNTIME_ARTIFACTS: ${RUNTIME_ARTIFACTS:-}"),

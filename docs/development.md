@@ -57,7 +57,7 @@ CLI 生成型资产源的 install 命令从私有 OSS 安装 CLI，避免每个�
 npm install -g "$ASSET_ARTIFACT_DIR/codespec-1.3.1.tgz"
 ```
 
-Runner 校验 sha256 后只读挂载该目录；install 的瞬态失败最多重试 3 次（5s/15s 退避、每次 180 秒），确定性错误立即失败。单独预热或核对对象时运行 `python scripts/cache-runtime-artifacts.py`（使用与 API 相同的 `S3_*` 环境变量）。更新 CLI 时提升版本或文件名，不覆盖旧 key。
+Runner 校验 sha256 后只读挂载该目录；install 的瞬态失败最多重试 3 次（5s/15s 退避、每次 180 秒，单次上限可用 `REAL_TASK_ASSET_INSTALL_TIMEOUT_MS` 覆盖），确定性错误立即失败。单独预热或核对对象时运行 `python scripts/cache-runtime-artifacts.py`（使用与 API 相同的 `S3_*` 环境变量）。更新 CLI 时提升版本或文件名，不覆盖旧 key。
 
 ## 数据集镜像自动准备 Worker
 
