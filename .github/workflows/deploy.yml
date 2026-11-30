@@ -118,6 +118,15 @@ jobs:
         env:
           S3_REGION: ${{ steps.region.outputs.value }}
         run: python scripts/cache-runner-tarball.py
+      # M8 (#446): mirror administrator-declared runtime CLI artifacts (for
+      # example the CodeSpec tarball) into the same private bucket. The api
+      # presigns the immutable <sha256>/<filename> key per case, so eval
+      # containers no longer download the tarball from a GitHub release.
+      - name: Ensure runtime CLI artifacts exist in OSS
+        env:
+          S3_REGION: ${{ steps.region.outputs.value }}
+          RUNTIME_ARTIFACTS: ${{ secrets.RUNTIME_ARTIFACTS }}
+        run: python scripts/cache-runtime-artifacts.py
 
   # M5-12: build one deterministic, content-addressed scripts bundle per
   # deployed commit and cache it in the same private OSS bucket. The api serves
@@ -180,6 +189,9 @@ jobs:
       # M8-26: ordered public dataset image sources. The deploy writes this
       # value into the backend .env; administrators can override it in the UI.
       DATASET_IMAGE_REGISTRIES: ${{ secrets.DATASET_IMAGE_REGISTRIES }}
+      # M8 (#446): immutable runtime CLI artifacts. The runner-cache job warms
+      # the objects; the api presigns them per install task.
+      RUNTIME_ARTIFACTS: ${{ secrets.RUNTIME_ARTIFACTS }}
       DISPATCH_TOKEN: ${{ secrets.FLOW_TOKEN }}
       # M8-34: GitHub workflow_job webhook secret; empty disables the webhook.
       GITHUB_WEBHOOK_SECRET: ${{ secrets.EVAL_GITHUB_WEBHOOK_SECRET }}
@@ -314,6 +326,7 @@ jobs:
             printf 'SELF_EVO_PUBLIC_BASE_URL=%s\n' "$self_evo_public_base_url"
             printf 'DATABASE_STORAGE_LIMIT_BYTES=%s\n' "$DATABASE_STORAGE_LIMIT_BYTES"
             printf 'DATASET_IMAGE_REGISTRIES=%s\n' "$DATASET_IMAGE_REGISTRIES"
+            printf 'RUNTIME_ARTIFACTS=%s\n' "${RUNTIME_ARTIFACTS:-}"
             printf 'SECRET_BOX_KEY=%s\n' "$SECRET_BOX_KEY"
             printf 'POSTGRES_PASSWORD=%s\n' "$POSTGRES_PASSWORD"
             printf 'AUTH_SESSION_SECRET=%s\n' "$AUTH_SESSION_SECRET"

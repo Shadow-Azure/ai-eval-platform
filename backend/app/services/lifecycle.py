@@ -81,6 +81,12 @@ RETRYABLE_FAILURE_CODES = frozenset(
         "upload_failed",
         "callback_retryable",
         "service_unavailable",
+        # M8 (#446): the runner already retried a transient install inside the
+        # case; these codes let a platform-level attempt (max_attempts > 1)
+        # try again after an OSS/network window instead of burning the case.
+        "asset_source_install_transient",
+        "asset_runtime_setup_transient",
+        "asset_artifact_unavailable",
     }
 )
 # Deterministic faults: retrying only burns budget.

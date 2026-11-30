@@ -42,6 +42,15 @@ class Settings(BaseSettings):
     # not be raised to cover queueing.
     dataset_image_tarball_prefix: str = "dataset-images/"
     dataset_image_tarball_ttl_seconds: int = 1200
+    # M8 (#446): runtime CLI artifacts (for example the CodeSpec tarball) are
+    # mirrored into the same private bucket and presigned per case. The value
+    # is a JSON array of {filename, sha256, url}; the deploy job uses ``url``
+    # to warm the cache and the api presigns the immutable
+    # ``<prefix>/<sha256>/<filename>`` key. Empty keeps the previous behaviour
+    # where the install command downloads from wherever it points.
+    runtime_artifacts: str = ""
+    runtime_artifact_prefix: str = "runtime-artifacts/"
+    runtime_artifact_ttl_seconds: int = 1800
 
     default_tenant_slug: str = "default"
     default_workspace_slug: str = "default"

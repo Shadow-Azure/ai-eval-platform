@@ -367,6 +367,28 @@ test("AGENTS keeps the host-migration secret constraint", () => {
   assert.ok(agents.includes("禁止依赖主机 `.env` 首次部署随机生成"));
 });
 
+test("deploy caches runtime CLI artifacts and passes the manifest to the api", () => {
+  const workflow = read(".github/workflows/deploy.yml");
+  const writer = read("deploy/write-managed-env.sh");
+  const compose = read("deploy/docker-compose.prod.yml");
+  assert.ok(workflow.includes("scripts/cache-runtime-artifacts.py"), "missing runtime artifact cache step");
+  assert.ok(
+    workflow.includes("RUNTIME_ARTIFACTS: ${{ secrets.RUNTIME_ARTIFACTS }}"),
+    "the deploy job must read the runtime artifact manifest from Secrets",
+  );
+  assert.ok(workflow.includes("printf 'RUNTIME_ARTIFACTS=%s\\n'"), "the managed env must carry the manifest");
+  assert.ok(writer.includes("|RUNTIME_ARTIFACTS|"), "the env writer must replace an old manifest");
+  assert.ok(
+    compose.includes("RUNTIME_ARTIFACTS: ${RUNTIME_ARTIFACTS:-}"),
+    "the api must receive the runtime artifact manifest",
+  );
+  assert.equal(
+    compose.split("\n").filter((line) => line.includes("RUNTIME_ARTIFACTS: ${RUNTIME_ARTIFACTS:-}")).length,
+    1,
+    "only the api presigns runtime artifacts; the worker does not",
+  );
+});
+
 test("deploy injects dataset image sources from GitHub Secrets", () => {
   const workflow = read(".github/workflows/deploy.yml");
   const writer = read("deploy/write-managed-env.sh");

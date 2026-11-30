@@ -43,6 +43,22 @@ bash scripts/publish-dataset-image.sh swebench/sweb.eval.x86_64.astropy_1776_ast
 
 对象 key 默认为 `dataset-images/<镜像引用 sha256>.tar.gz`；阿里云 OSS 的内网 endpoint 从 `s3_endpoint` 自动派生，特殊部署可用 `S3_INTERNAL_ENDPOINT` 覆盖。OSS 保持私有，实例只拿短时 URL；未发布的镜像自动回退公开源。按实际镜像数量配置生命周期与容量监控，全量 SWE-bench 镜像会占 1TB 级存储。
 
+## 运行时 CLI 制品缓存
+
+CLI 生成型资产源的 install 命令从私有 OSS 安装 CLI，避免每个用例回源 GitHub release。制品清单写入 GitHub Secret `RUNTIME_ARTIFACTS`：
+
+```json
+[{"filename":"codespec-1.3.1.tgz","sha256":"<sha256>","url":"https://github.com/.../codespec-1.3.1.tgz"}]
+```
+
+部署流水线的 `runner-cache` 作业按 sha256 缓存为 `runtime-artifacts/<sha256>/<filename>`，API 为安装任务签发内网 presigned URL，外网固定 Runner 使用同一响应的公网回退。资产源 install 命令引用 `$ASSET_ARTIFACT_DIR`：
+
+```sh
+npm install -g "$ASSET_ARTIFACT_DIR/codespec-1.3.1.tgz"
+```
+
+Runner 校验 sha256 后只读挂载该目录；install 的瞬态失败最多重试 3 次（5s/15s 退避、每次 180 秒），确定性错误立即失败。单独预热或核对对象时运行 `python scripts/cache-runtime-artifacts.py`（使用与 API 相同的 `S3_*` 环境变量）。更新 CLI 时提升版本或文件名，不覆盖旧 key。
+
 ## 数据集镜像自动准备 Worker
 
 镜像 tar 缺失由后台准备 Worker 自动补齐；它使用独立 Docker-in-Docker，不挂宿主 Docker socket。部署脚本在数据盘父目录存在且可用空间不低于 `DATASET_IMAGE_PREP_MIN_FREE_BYTES` 时自动启动或更新 `image-prep` profile，有镜像正在领取处理时跳过本次更新，避免普通部署中断拉取或上传。首次部署或手工排查仍可显式启动：

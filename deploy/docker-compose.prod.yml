@@ -37,6 +37,9 @@ services:
       # M8-26: deploy-time default public image sources; administrators may
       # override the ordered list from the console.
       DATASET_IMAGE_REGISTRIES: ${DATASET_IMAGE_REGISTRIES:-docker.io}
+      # M8 (#446): immutable runtime CLI artifacts presigned into install tasks.
+      # The deploy pipeline warms the objects in the same private bucket.
+      RUNTIME_ARTIFACTS: ${RUNTIME_ARTIFACTS:-}
       REDIS_URL: redis://redis:6379/0
       S3_ENDPOINT: ${S3_ENDPOINT:-}
       S3_BUCKET: ${S3_BUCKET:-}
