@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 from app.config import get_settings
@@ -109,6 +111,40 @@ def test_ensure_runtime_artifact_refuses_a_digest_mismatch(asset_store) -> None:
     with pytest.raises(asset_artifacts.RuntimeArtifactError, match="sha256 不匹配"):
         asset_artifacts.ensure_runtime_artifact(store, artifact, downloader=lambda _url: PAYLOAD)
     assert not asset_store.has(asset_artifacts.artifact_key(artifact.filename, artifact.sha256))
+
+
+class _ArtifactHandler(BaseHTTPRequestHandler):
+    def do_GET(self) -> None:  # noqa: N802
+        if self.path == "/codespec.tgz":
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(PAYLOAD)))
+            self.end_headers()
+            self.wfile.write(PAYLOAD)
+            return
+        self.send_response(404)
+        self.end_headers()
+
+    def log_message(self, *_args) -> None:
+        return
+
+
+def test_ensure_runtime_artifact_downloads_over_http_without_injection(asset_store) -> None:
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _ArtifactHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        url = f"http://127.0.0.1:{server.server_address[1]}/codespec.tgz"
+        artifact = asset_artifacts.RuntimeArtifact(
+            filename="codespec-1.3.1.tgz", sha256=DIGEST, url=url
+        )
+        store = asset_artifacts.object_store_from_settings(get_settings())
+        assert store is not None
+        result = asset_artifacts.ensure_runtime_artifact(store, artifact)
+        assert result.uploaded is True
+        assert asset_store.bodies[f"/eval-artifacts/{result.key}"] == PAYLOAD
+    finally:
+        server.shutdown()
+        thread.join()
 
 
 def test_ensure_runtime_artifact_replaces_a_zero_byte_object(asset_store) -> None:

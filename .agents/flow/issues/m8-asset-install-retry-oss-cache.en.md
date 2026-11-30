@@ -9,6 +9,7 @@ priority: P2
 status: in-progress
 scope:
   - .agents/flow/issues/m8-asset-install-retry-oss-cache.*
+  - .agents/flow/issues/m8-swebench-django-test-selection.*
   - .github/workflows/deploy.yml
   - deploy/**
   - backend/app/config.py

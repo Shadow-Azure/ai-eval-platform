@@ -896,7 +896,7 @@ async function realCase(
             {
               phase: error.phase ?? null,
               retryable: error.retryable === true,
-              extra: { stderr: (error.setupStderr || "").slice(-4000) },
+              extra: { stderr: (error.setupStderr || "").slice(-8000) },
             },
           );
         }

@@ -1,5 +1,5 @@
 # 双语配对一致性记录（docs/i18n/README.md）：两侧在最后一次确认一致状态下的
 # git blob hash。两种语言同等权威；编辑任一侧后带上另一侧，然后重录：
 #   pnpm run record:i18n -- .agents/flow/issues/m8-asset-install-retry-oss-cache.md
-m8-asset-install-retry-oss-cache.md: e8326c601c7719a0a10522dc61fc8c70b963a84c
-m8-asset-install-retry-oss-cache.en.md: 3771247a5bc1e2816185ec3e4a799721b14451b8
+m8-asset-install-retry-oss-cache.md: 44be37ddacaf23ab36c9a85079e0edc1e65d79b8
+m8-asset-install-retry-oss-cache.en.md: 2007801d31b9b8861226c08d620d071d9158e828
