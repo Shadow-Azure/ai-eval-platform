@@ -27,6 +27,11 @@ CLASSIFICATION_TABLE = {
     "upload_failed": "retryable",
     "callback_retryable": "retryable",
     "service_unavailable": "retryable",
+    # M8 (#446): a transient asset install gets a platform retry once the
+    # runner's own bounded retries are exhausted.
+    "asset_source_install_transient": "retryable",
+    "asset_runtime_setup_transient": "retryable",
+    "asset_artifact_unavailable": "retryable",
     # retryable（前缀）
     "network_timeout": "retryable",
     "network_reset": "retryable",
@@ -39,6 +44,7 @@ CLASSIFICATION_TABLE = {
     "credential_unavailable": "permanent",
     "commit_missing": "permanent",
     "asset_invalid": "permanent",
+    "asset_source_install_failed": "permanent",
     "image_unavailable": "permanent",
     "validation_error": "permanent",
     "callback_permanent": "permanent",
