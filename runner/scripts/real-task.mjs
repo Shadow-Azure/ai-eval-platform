@@ -1060,10 +1060,12 @@ async function realCase(
       writeFileSync(testPatchPath, task.test_patch || "");
       dockerRun(datasetAdapter.applyTestPatchArgs(resolvedEnvironmentImage, workdir, testPatchPath), { timeout: 120_000 });
       const testResult = dockerRun(
-        datasetAdapter.testArgs(resolvedEnvironmentImage, workdir, datasetAdapter.testIds(task)),
+        datasetAdapter.testArgs(resolvedEnvironmentImage, workdir, task),
         { allowFailure: true, timeout: 1_800_000 },
       );
-      const report = datasetAdapter.parseReport(task, `${testResult.stdout}\n${testResult.stderr}`);
+      const report = datasetAdapter.parseReport(task, `${testResult.stdout}\n${testResult.stderr}`, {
+        exitStatus: testResult.status,
+      });
       return {
         score: report.score,
         traceBundle: collectCapture(traceBytes.toString("utf8")),

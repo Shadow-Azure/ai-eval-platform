@@ -1117,6 +1117,9 @@ def shard_tasks(
             "prompt_suffix": run.prompt_suffix or "",
             "repo": (case.task_json or {}).get("repo"),
             "base_commit": (case.task_json or {}).get("base_commit"),
+            # Issue #445: the dataset adapter selects the repo test command
+            # from the upstream version (Django 1.9 vs later).
+            "version": (case.task_json or {}).get("version"),
             "environment_image": image,
             "image_tarball": dataset_image_tarballs.task_image_tarball(settings, image),
             "test_patch": (case.task_json or {}).get("test_patch"),

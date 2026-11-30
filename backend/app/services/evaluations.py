@@ -304,6 +304,10 @@ def create_synthetic_evaluation(
                     "base_commit": case.base_commit,
                     "test_patch": case.test_patch,
                     "expected_metrics": case.expected_metrics_json,
+                    # Issue #445: the scoring command depends on the upstream
+                    # repo version (the official harness pins Django 1.9 to
+                    # the no-parallel runner).
+                    "version": (case.extra_json or {}).get("version"),
                     # M8-25: freeze the per-instance runner image with the task
                     # view so a later dataset edit cannot change it.
                     "environment_image": case.environment_image,
