@@ -67,6 +67,14 @@ function singleQuotesBefore(text, index) {
   return count;
 }
 
+function doubleQuotesBefore(text, index) {
+  let count = 0;
+  for (let position = 0; position < index; position += 1) {
+    if (text[position] === '"') count += 1;
+  }
+  return count;
+}
+
 /**
  * Issue #452: make a legacy install command use the mounted OSS artifact.
  *
@@ -104,11 +112,17 @@ export function rewriteInstallCommandForArtifacts(command, files) {
     // quoted literal (quotes included) with the double-quoted variable.
     let updated = rewritten.replace(
       new RegExp(`'https?://[^'\\s]*${escapeRegExp(filename)}(?:[?#][^'\\s]*)?'`, "g"),
-      (literal) => {
+      (literal, offset) => {
         const url = literal.slice(1, -1);
         if (!SAFE_URL_RE.test(url)) return literal;
         fallbackUrl ??= url;
-        return `"$_asset_artifact_${index}"`;
+        // A Python `-c "... urlretrieve('URL', ...)"` keeps the single quote
+        // as a literal character inside the shell double quote. Replacing the
+        // whole literal with plain double quotes would drop the Python quotes;
+        // close/reopen the shell quote around the variable and keep them.
+        return doubleQuotesBefore(rewritten, offset) % 2 === 1
+          ? `'"$_asset_artifact_${index}"'`
+          : `"$_asset_artifact_${index}"`;
       },
     );
     updated = updated.replace(pattern, (url, offset) => {
