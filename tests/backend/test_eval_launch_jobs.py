@@ -276,3 +276,39 @@ def test_template_launch_does_not_recheck_images_twice(
     assert response.status_code == 202, response.text
     assert True in calls
     assert False in calls
+
+
+def test_sync_retry_reconciles_an_existing_failed_launch(
+    client: TestClient,
+    session: Session,
+    monkeypatch,
+) -> None:
+    """A failed async row must not hide the run a same-key sync retry creates."""
+
+    ids = seed_launch(session)
+    template = create_template(client, ids)
+    monkeypatch.setattr(launch_service, "execute_launch", lambda *args, **kwargs: None)
+
+    accepted = _async_launch(client, template["id"], key="sync-after-async")
+    assert accepted.status_code == 202, accepted.text
+    launch_id = accepted.json()["launch_id"]
+    launch = session.get(EvalLaunch, launch_id)
+    assert launch is not None
+    launch.phase = "failed"
+    launch.error_code = "launch_worker_lost"
+    launch.error_message = "启动后台任务已中断，请重试"
+    launch.retryable = True
+    session.commit()
+
+    sync = client.post(
+        f"/api/v1/eval-templates/{template['id']}/launch",
+        headers={"Idempotency-Key": "sync-after-async"},
+        json={},
+    )
+    assert sync.status_code == 202, sync.text
+    run_id = sync.json()["run_id"]
+
+    progress = client.get(f"/api/v1/eval-launches/{launch_id}").json()
+    assert progress["phase"] == "done"
+    assert progress["run_id"] == run_id
+    assert progress["terminal"] is True
