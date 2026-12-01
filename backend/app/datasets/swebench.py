@@ -90,7 +90,7 @@ METRIC_CONFIGS: dict[str, dict[str, Any]] = {
     "resolved_rate_valid": {
         "version": 1,
         "aggregator_key": "ratio",
-        "numerator": {"case_result": "resolved"},
+        "numerator": {"case_result": "valid_resolved"},
         "denominator": {"case_set": "execution_succeeded"},
         "display_kind": "percentage",
         "display_name": "解决率（有效执行口径）",

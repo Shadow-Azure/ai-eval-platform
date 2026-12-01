@@ -275,6 +275,19 @@ const denominatorPolicyLabels: Record<string, string> = {
   terminal_cases: "终态用例",
   executed: "已执行用例",
   cases_with_tokens: "有轨迹的用例",
+  selected_total: "全部选中用例",
+  graded: "已评分用例",
+  execution_succeeded: "执行成功用例",
+};
+
+// #456: dataset versions imported before the metric-config change have a
+// null denominator_policy on their frozen MetricDefinition. Keep the card
+// label honest without a data migration.
+const denominatorPolicyFallbacks: Record<string, string> = {
+  resolved_rate: "selected_total",
+  resolved_rate_valid: "execution_succeeded",
+  resolved_rate_scored: "graded",
+  execution_failure_rate: "selected_total",
 };
 
 const directionLabels: Record<string, string> = {
@@ -292,9 +305,13 @@ const displayKindLabels: Record<string, string> = {
   histogram: "直方图",
 };
 
-function denominatorPolicyLabel(value: string | null | undefined): string {
-  if (!value) return "未声明";
-  return denominatorPolicyLabels[value] ?? value;
+function denominatorPolicyLabel(
+  value: string | null | undefined,
+  metricKey?: string,
+): string {
+  const resolved = value ?? (metricKey ? denominatorPolicyFallbacks[metricKey] : undefined);
+  if (!resolved) return "未声明";
+  return denominatorPolicyLabels[resolved] ?? resolved;
 }
 
 function directionLabel(value: string): string {
@@ -2039,7 +2056,7 @@ function ResultsPanel(props: ResultsPanelProps) {
             <MetricDeltaLine delta={deltaByKey.get(metric.metric_key)} />
             <div className="eval-metric-meta">
               {formatMetricCounter(metric, metric.numerator)} / {formatDecimal(metric.denominator)} · 分母：
-              {denominatorPolicyLabel(metric.denominator_policy)}
+              {denominatorPolicyLabel(metric.denominator_policy, metric.metric_key)}
             </div>
             {metric.formula_text ? (
               <Tooltip title={metric.formula_text}>

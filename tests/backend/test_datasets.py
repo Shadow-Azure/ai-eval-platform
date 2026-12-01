@@ -338,6 +338,7 @@ def test_swebench_official_metrics_registered_on_import(seeded: Session) -> None
     valid = next(m for m in metrics if m.metric_key == "resolved_rate_valid")
     assert valid.config_json["denominator"] == {"case_set": "execution_succeeded"}
     assert valid.denominator_policy == "execution_succeeded"
+    assert valid.config_json["numerator"] == {"case_result": "valid_resolved"}
 
 
 def test_metric_registration_whitelist_enforced(seeded: Session) -> None:

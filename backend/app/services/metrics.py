@@ -20,7 +20,16 @@ from ..datasets import DatasetAdapter
 from ..models import AGGREGATOR_WHITELIST, Dataset, MetricDefinition
 
 # design 07 §3.2：分子引用的用例结果集合 / 分母引用的用例集合白名单。
-CASE_RESULT_KEYS = ("resolved", "unresolved", "not_scored", "execution_failed")
+# #456: ``valid_resolved`` is the intersection of result=resolved and
+# execution=succeeded; it lets resolved_rate_valid state its numerator without
+# implying that every resolved case had a successful execution.
+CASE_RESULT_KEYS = (
+    "resolved",
+    "unresolved",
+    "not_scored",
+    "execution_failed",
+    "valid_resolved",
+)
 # #456: ``execution_succeeded`` is a case set (execution status), not a result
 # set. It is the denominator for resolved_rate_valid, the basis that excludes
 # infrastructure failures from the scored population.
