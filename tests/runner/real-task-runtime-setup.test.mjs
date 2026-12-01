@@ -926,6 +926,17 @@ test("exhausted transient install attempts report a retryable transient code", a
     assert.equal(failure.retryable, true);
     assert.match(failure.message, /第 1 次/);
     assert.match(failure.message, /第 3 次/);
+    assert.equal(failure.attempts.length, 3);
+    assert.deepEqual(
+      failure.attempts.map(({ attempt, transient, code }) => ({ attempt, transient, code })),
+      [
+        { attempt: 1, transient: true, code: "E503" },
+        { attempt: 2, transient: true, code: "E503" },
+        { attempt: 3, transient: true, code: "E503" },
+      ],
+    );
+    assert.match(failure.attempts[0].summary, /E503/);
+    assert.match(failure.attempts[0].summary, /503 Service Unavailable/);
 
     const score = JSON.parse(ctx.platform.objects.get(completed[0].body.score_manifest.object_key).toString("utf8"));
     assert.equal(score["case-real"].error, "asset_source_install_transient");
@@ -963,6 +974,15 @@ test("a deterministic install failure fails on the first attempt", async () => {
     assert.equal(completed[0].body.failure.code, "asset_runtime_setup_failed");
     assert.equal(completed[0].body.failure.retryable, false);
     assert.doesNotMatch(completed[0].body.failure.message, /连续/);
+    assert.deepEqual(completed[0].body.failure.attempts, [
+      {
+        attempt: 1,
+        transient: false,
+        code: "E404",
+        summary:
+          "[E404] npm error code E404 — npm error 404 Not Found",
+      },
+    ]);
   } finally {
     rmSync(fakeBin, { recursive: true, force: true });
     await ctx.close();

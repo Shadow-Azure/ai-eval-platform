@@ -3238,10 +3238,42 @@ function CaseDrawer({
                   description={
                     <div className="case-failure-detail">
                       {failure.message ? (
-                        <div className="case-failure-message">{failure.message}</div>
+                        <div className="case-failure-message" title={failure.message}>
+                          {failure.attempts.length > 0 && failure.message.includes("：")
+                            ? failure.message.slice(0, failure.message.indexOf("："))
+                            : failure.message}
+                        </div>
                       ) : (
-                        <div className="muted small">平台未收到上游原文；请打开轨迹查看详情。</div>
+                        <div className="muted small">
+                          {failure.attempts.length > 0
+                            ? "平台未收到汇总原文；逐次尝试如下。"
+                            : "平台未收到上游原文；请打开轨迹查看详情。"}
+                        </div>
                       )}
+                      {failure.attempts.length > 0 ? (
+                        <div className="case-failure-attempts">
+                          <div className="case-failure-attempts-title">
+                            安装尝试（{failure.attempts.length}）
+                          </div>
+                          {failure.attempts.map((attempt) => (
+                            <div className="case-failure-attempt" key={attempt.attempt}>
+                              <span className="case-failure-attempt-no">第 {attempt.attempt} 次</span>
+                              <Tag color={attempt.transient ? "warning" : "error"}>
+                                {attempt.transient ? "瞬态" : "确定性"}
+                              </Tag>
+                              <span className="case-failure-attempt-code mono">
+                                {attempt.code === "unknown" ? "未识别错误码" : attempt.code}
+                              </span>
+                              <span
+                                className="case-failure-attempt-summary"
+                                title={attempt.summary}
+                              >
+                                {attempt.summary.replace(/^\[[^\]]+\]\s*/, "")}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      ) : null}
                       <Space wrap size="middle">
                         {failure.requestId ? (
                           <Typography.Text className="mono small" copyable>

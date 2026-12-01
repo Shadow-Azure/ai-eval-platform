@@ -21,7 +21,7 @@ workflow --校验 dispatch--> 拉取 manifest --校验 sha256--> 执行用例
 
 ## 失败原因透传
 
-完成回调（`completion`）与失败回调（`failure`）都可携带可选对象 `failure`：`code`（必填，如 `model_rate_limited`、`model_quota_exhausted`、`model_authentication_failed`、`agent_timeout`、`agent_crashed`、`asset_source_install_failed`）、`message`（上游原文、HTTP 状态与 request_id，≤1000 字符）、`phase`、`request_id`、`http_status` 与 `retryable`。字段整体可缺省，旧 Runner 与旧的评分报告仍然合法；平台解析时兼容只写 `error`/`message` 的旧评分条目。`model_rate_limited` 进入既有 attempt 重试预算，`model_quota_exhausted` 等永久失败不再重试。
+完成回调（`completion`）与失败回调（`failure`）都可携带可选对象 `failure`：`code`（必填，如 `model_rate_limited`、`model_quota_exhausted`、`model_authentication_failed`、`agent_timeout`、`agent_crashed`、`asset_source_install_failed`）、`message`（上游原文、HTTP 状态与 request_id，≤1000 字符）、`phase`、`request_id`、`http_status`、`retryable`，以及安装重试窗口的 `attempts`（每项 `attempt/transient/code/summary`，最多 5 项；`code` 是真实 npm error code、HTTP 状态或 spawn 错误码，`summary` ≤220 字符且不得只剩 npm 日志路径）。字段整体可缺省，旧 Runner 与旧的评分报告仍然合法；平台解析时兼容只写 `error`/`message` 的旧评分条目。`model_rate_limited` 进入既有 attempt 重试预算，`model_quota_exhausted` 等永久失败不再重试；安装窗口内任一次 attempt 为瞬态时整体按瞬态代码进入平台重试预算，确定性 attempt 仍在 Runner 内快速失败。
 
 ## 安全边界
 
