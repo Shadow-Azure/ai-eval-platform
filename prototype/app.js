@@ -312,6 +312,41 @@ const mock = {
       lastRun: { id: null, status: "draft", at: "尚未启动", progress: 0 },
       recentRuns: [],
     },
+    {
+      id: "tpl-005",
+      name: "SWE-bench val mini · deepseek-flash × 竞争态 × OpenSpec 并发5",
+      description: "生产 val mini 回归组合：10 个用例、OpenSpec 生成型资产、竞争态 spot 池，并发 5。",
+      enabled: true,
+      dataset: "SWE-bench val mini",
+      datasetVersion: "v2026.11-val-mini",
+      datasetCount: 10,
+      agent: "Claude Code",
+      agentVersion: "2.1.4",
+      runtimeKey: "claude",
+      assetSource: "openspec",
+      assetSourceName: "OpenSpec-cn",
+      assetRef: "main",
+      assetCommit: "a7ec2006",
+      assetCount: 12,
+      assetMeta: "main · 12 项 · 提交 a7ec2006",
+      model: "deepseek-flash",
+      provider: "DeepSeek",
+      credential: "DeepSeek · sk-ds-••••8c21",
+      pool: "Linux Spot Pool",
+      poolMeta: "6 在线 / 8 上限",
+      caseSelection: "全部 10 个用例",
+      concurrency: 5,
+      timeout: "单用例 30 分钟",
+      retries: "关闭 · 每用例 1 次 attempt",
+      maxTurns: "默认 200 轮",
+      agentTimeout: "30 分钟",
+      promptSuffix: "",
+      updated: "今天 13:46",
+      createdBy: "张宁",
+      launches: 0,
+      lastRun: { id: null, status: "draft", at: "尚未启动", progress: 0 },
+      recentRuns: [],
+    },
   ],
   datasets: [
     {
@@ -1859,6 +1894,194 @@ function openTemplateLaunch(templateId, { failed = false } = {}) {
     `,
     footer: `<button class="btn" data-action="close-modal">取消</button><button class="btn btn-primary" data-action="confirm-template-launch" data-template="${template.id}">${icon("play", 13)} 确认启动</button>`,
   });
+}
+
+// 启动不再是“一次请求等到全部完成”：先返回 202，再在弹层里展示资产解析、
+// 镜像校验和评测创建的当前阶段。原型用本地计时模拟后台进度；生产实现见
+// issue 的“最终解决方案”，由前端轮询启动状态接口驱动同一套步骤。
+let templateLaunchProgress = null;
+let templateLaunchTimer = null;
+
+function templateLaunchSteps(state) {
+  return [
+    {
+      title: "启动请求已受理",
+      detail: "服务端已创建启动任务并返回 202，不再占用浏览器连接",
+    },
+    {
+      title: "解析 Agent 资产",
+      detail: `解析 ${state.assetSourceName} · ${state.assetRef}，冻结 Agent 资产快照`,
+    },
+    {
+      title: "校验镜像与环境",
+      detail: `检查 ${state.imageCount} 个 SWE-bench 镜像、资源池容量与模型凭据`,
+    },
+    {
+      title: "创建评测并派发",
+      detail: `写入 eval_run 并派发到 ${state.pool}`,
+    },
+  ];
+}
+
+function templateLaunchProgressBody() {
+  const state = templateLaunchProgress;
+  if (!state) return "";
+  const done = state.status === "done";
+  const elapsed = Math.max(0, Math.floor((Date.now() - state.startedAt) / 1000));
+  const percent = done
+    ? 100
+    : Math.min(96, Math.round(((state.step + 0.5) / state.steps.length) * 100));
+  const steps = state.steps
+    .map((step, index) => {
+      const stepState = done || index < state.step ? "done" : index === state.step ? "running" : "pending";
+      return `
+        <li class="launch-step ${stepState}">
+          <span class="launch-step-marker">${
+            stepState === "done"
+              ? icon("check", 12)
+              : stepState === "running"
+                ? '<span class="spinner"></span>'
+                : `<span class="launch-step-index">${index + 1}</span>`
+          }</span>
+          <span class="launch-step-copy">
+            <strong>${step.title}</strong>
+            <span>${step.detail}</span>
+          </span>
+          <span class="launch-step-state">${stepState === "done" ? "已完成" : stepState === "running" ? "进行中" : "等待中"}</span>
+        </li>
+      `;
+    })
+    .join("");
+  return `
+    <div class="launch-progress">
+      <div class="launch-progress-hero">
+        <div class="launch-progress-orb ${done ? "done" : ""}">${done ? icon("check", 20) : '<span class="spinner spinner-lg"></span>'}</div>
+        <div class="launch-progress-copy">
+          <h3>${done ? "评测已创建" : "正在启动评测"}</h3>
+          <p>${done ? `已派发到 ${esc(state.pool)}，用例 ${state.imageCount} 个；可以关闭窗口或直接查看评测。` : `从「${esc(state.templateName)}」启动 · 已用 ${elapsed} 秒`}</p>
+        </div>
+        <span class="tag ${done ? "tag-success" : "tag-primary"}">${done ? "已完成" : "后台执行"}</span>
+      </div>
+      <div class="progress launch-progress-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${percent}">
+        <span style="width:${percent}%"></span>
+      </div>
+      <ol class="launch-steps">${steps}</ol>
+      <div class="banner ${done ? "success" : ""}" style="margin-top:14px">
+        ${icon(done ? "check" : "clock", 15)}
+        <div>${
+          done
+            ? "<strong>评测已创建。</strong> 资产快照与镜像检查结果已冻结；后续执行进度在评测详情查看。"
+            : "<strong>启动在后台继续执行，关闭此窗口不会中断。</strong> 资产解析和镜像校验可能持续数十秒；完成后会出现在评测列表，不再以 504 结束。"
+        }</div>
+      </div>
+    </div>
+  `;
+}
+
+function templateLaunchProgressActions() {
+  const done = templateLaunchProgress?.status === "done";
+  return `
+    <button class="btn" data-action="${done ? "close-modal" : "close-launch-progress"}">${done ? "关闭" : "关闭窗口"}</button>
+    <button class="btn btn-primary" data-action="template-launch-view" ${done ? "" : "disabled"}>${icon("arrowRight", 13)} 查看评测</button>
+  `;
+}
+
+function refreshTemplateLaunchProgress() {
+  const content = document.querySelector("#launch-progress-content");
+  if (content) content.innerHTML = templateLaunchProgressBody();
+  const footer = document.querySelector(".template-launch-progress-modal .modal-footer");
+  if (footer) footer.innerHTML = templateLaunchProgressActions();
+  const subtitle = document.querySelector(".template-launch-progress-modal .modal-subtitle");
+  if (subtitle && templateLaunchProgress) {
+    subtitle.textContent =
+      templateLaunchProgress.status === "done"
+        ? `已完成 · ${templateLaunchProgress.imageCount} 个用例`
+        : `从「${templateLaunchProgress.templateName}」`;
+  }
+}
+
+function startTemplateLaunch(templateId) {
+  const template = evalTemplateById(templateId);
+  templateLaunchProgress = {
+    templateId: template.id,
+    templateName: template.name,
+    assetSourceName: template.assetSourceName || "Agent 资产",
+    assetRef: template.assetRef || "—",
+    imageCount: template.datasetCount || 0,
+    pool: template.pool,
+    steps: templateLaunchSteps({
+      assetSourceName: template.assetSourceName || "Agent 资产",
+      assetRef: template.assetRef || "—",
+      imageCount: template.datasetCount || 0,
+      pool: template.pool,
+    }),
+    step: 0,
+    status: "running",
+    startedAt: Date.now(),
+  };
+  if (templateLaunchTimer) clearInterval(templateLaunchTimer);
+  modal({
+    title: "启动评测",
+    subtitle: `从「${template.name}」`,
+    wide: true,
+    className: "template-launch-progress-modal",
+    animate: false,
+    body: `<div id="launch-progress-content">${templateLaunchProgressBody()}</div>`,
+    footer: templateLaunchProgressActions(),
+  });
+  templateLaunchTimer = setInterval(() => {
+    const state = templateLaunchProgress;
+    if (!state || state.status !== "running") {
+      if (templateLaunchTimer) clearInterval(templateLaunchTimer);
+      templateLaunchTimer = null;
+      return;
+    }
+    const elapsed = (Date.now() - state.startedAt) / 1000;
+    // 原型节奏：4s 进入资产解析，8s 进入镜像校验，13s 创建评测，17s 完成。
+    const nextStep = elapsed >= 13 ? 3 : elapsed >= 8 ? 2 : elapsed >= 4 ? 1 : 0;
+    if (nextStep !== state.step) state.step = nextStep;
+    if (elapsed >= 17) {
+      state.status = "done";
+      state.step = state.steps.length;
+      if (templateLaunchTimer) clearInterval(templateLaunchTimer);
+      templateLaunchTimer = null;
+    }
+    refreshTemplateLaunchProgress();
+  }, 500);
+}
+
+function openCreatedLaunchRun() {
+  const state = templateLaunchProgress;
+  if (!state) return;
+  const template = evalTemplateById(state.templateId);
+  const runId = "eval-011";
+  if (!mock.evalRuns.some((run) => run.id === runId)) {
+    mock.evalRuns.unshift({
+      id: runId,
+      name: template.name,
+      templateId: template.id,
+      dataset: template.dataset,
+      datasetVersion: template.datasetVersion,
+      agent: template.agent,
+      agentVersion: template.agentVersion,
+      model: template.model,
+      provider: template.provider,
+      pool: template.pool,
+      status: "queued",
+      progress: 0,
+      submitted: template.datasetCount,
+      completed: 0,
+      resolved: 0,
+      runningCases: 0,
+      failed: 0,
+      queued: template.datasetCount,
+      started: "刚刚",
+      duration: "—",
+      cost: "¥0.00",
+    });
+  }
+  templateLaunchProgress = null;
+  go(`/evals/${runId}?fromTemplate=${template.id}`);
 }
 
 function openTemplateDelete(templateId) {
@@ -4460,6 +4683,10 @@ function openOverlay(html) {
 }
 
 function closeOverlay() {
+  if (templateLaunchTimer) {
+    clearInterval(templateLaunchTimer);
+    templateLaunchTimer = null;
+  }
   document.querySelector("#portal-root").innerHTML = "";
 }
 
@@ -5665,9 +5892,18 @@ function handleAction(action, target) {
       openTemplateLaunch(template.id, { failed: true });
       return;
     }
+    startTemplateLaunch(template.id);
+    return;
+  }
+  if (action === "close-launch-progress") {
+    const running = templateLaunchProgress?.status === "running";
     closeOverlay();
-    toast(`已从「${template.name}」启动评测，正在解析资产与镜像`);
-    go(`/evals/eval-001?fromTemplate=${template.id}`);
+    if (running) toast("启动已转入后台，完成后会出现在评测列表");
+    return;
+  }
+  if (action === "template-launch-view") {
+    if (!templateLaunchProgress || templateLaunchProgress.status !== "done") return;
+    openCreatedLaunchRun();
     return;
   }
   if (action === "new-template") {
