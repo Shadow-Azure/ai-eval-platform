@@ -15,7 +15,10 @@ const DJANGO_EVAL_ENV = [
   "export PYTHONIOENCODING=utf8",
   "export LANGUAGE=en_US:en",
 ].join(" && ");
-const PYTEST_ARGS = ["-m", "pytest", "-q", "-rA"];
+// Disable pytest colour output as well as stripping it at parse time: the
+// adapter must not depend on the test command's colour configuration.
+const PYTEST_ARGS = ["-m", "pytest", "-q", "-rA", "--color=no"];
+const NO_COLOR_ENV = ["-e", "NO_COLOR=1", "-e", "PY_COLORS=0"];
 
 // Official SWE-bench NON_TEST_EXTS: a test patch may touch fixtures next to
 // the tests, and those files must not become test-selection arguments.
@@ -85,7 +88,7 @@ export function testArgs(image, workdir, taskOrDirectives) {
   // test names as command arguments.
   const task = Array.isArray(taskOrDirectives) ? null : taskOrDirectives;
   const directives = Array.isArray(taskOrDirectives) ? taskOrDirectives : testDirectives(task);
-  const docker = ["run", "--rm", "-v", `${workdir}:/testbed`, image];
+  const docker = ["run", "--rm", ...NO_COLOR_ENV, "-v", `${workdir}:/testbed`, image];
   if (isDjango(task)) {
     const command = [testCommand(task), ...directives.map(shellQuote)].join(" ");
     return [...docker, "bash", "-lc", `cd /testbed && ${DJANGO_EVAL_ENV} && ${command}`];
@@ -102,10 +105,19 @@ export function testIds(task) {
   return [...(expected.fail_to_pass || []), ...(expected.pass_to_pass || [])];
 }
 
+// pytest colourises PASSED/FAILED by default when a terminal or forced colour
+// config is present; the SGR prefix sits before the status word, so strip it
+// before any line matching. Django logs are handled the same way.
+const ANSI_SGR_RE = /\x1b\[[0-9;]*m/g;
+
+function stripAnsi(value) {
+  return String(value ?? "").replace(ANSI_SGR_RE, "");
+}
+
 function parsePytestLog(output) {
   const statuses = new Map();
   for (const rawLine of String(output || "").split("\n")) {
-    const match = /^(PASSED|FAILED|ERROR|SKIPPED|XFAIL|XPASS)\s+(\S+)/.exec(rawLine.trim());
+    const match = /^(PASSED|FAILED|ERROR|SKIPPED|XFAIL|XPASS)\s+(\S+)/.exec(stripAnsi(rawLine).trim());
     if (!match) continue;
     statuses.set(match[2], match[1]);
   }
@@ -121,7 +133,7 @@ function parseDjangoLog(output) {
   const statuses = new Map();
   let previousTest = null;
   for (const rawLine of String(output || "").split("\n")) {
-    let line = rawLine.trim();
+    let line = stripAnsi(rawLine).trim();
 
     if (line.includes("--version is equivalent to version")) {
       statuses.set("--version is equivalent to version", "PASSED");
@@ -185,7 +197,7 @@ export function parseReport(task, output, options = {}) {
   const exitStatus = opts.exitStatus ?? opts.status ?? opts.exitCode;
   const commandFailed = !Number.isInteger(exitStatus) || exitStatus !== 0;
   if (failToPass.length + passToPass.length > 0 && statuses.size === 0 && commandFailed) {
-    const tail = String(output || "")
+    const tail = stripAnsi(output)
       .trim()
       .split("\n")
       .slice(-10)

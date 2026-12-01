@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { getDatasetAdapter, getRuntimeAdapter, datasetAdapterKeys, runtimeAdapterKeys } from "../../runner/lib/adapters.mjs";
 
 test("registry exposes the built-in plugins", () => {
@@ -108,6 +109,8 @@ test("Django uses the runtests entry point and never passes display names to pyt
   assert.match(command, /model_forms\.tests/);
   assert.match(command, /LANG=en_US\.UTF-8/);
   assert.doesNotMatch(command, /test_modelform_subclassed_model/);
+  assert.ok(args.includes("NO_COLOR=1"));
+  assert.ok(args.includes("PY_COLORS=0"));
 
   const legacy = adapter.testArgs("registry/django:latest", "/tmp/eval-work", djangoTask({ version: "1.9" }));
   assert.match(legacy.at(-1), /\.\/tests\/runtests\.py --verbosity 2/);
@@ -126,6 +129,9 @@ test("non-Django repos keep pytest and use test-file directives", () => {
   assert.ok(args.includes("-m"));
   assert.ok(args.includes("pytest"));
   assert.ok(args.includes("-rA"));
+  assert.ok(args.includes("--color=no"));
+  assert.ok(args.includes("NO_COLOR=1"));
+  assert.ok(args.includes("PY_COLORS=0"));
   assert.equal(args.at(-1), "astropy/table/tests/test_mixin.py");
 });
 
@@ -181,6 +187,74 @@ test("pytest summary lines still drive F2P/P2P status", () => {
   assert.deepEqual(report.score[task.case_key].tests_status.FAIL_TO_PASS.success, ["t::a"]);
   assert.deepEqual(report.score[task.case_key].tests_status.FAIL_TO_PASS.failure, ["t::b"]);
   assert.deepEqual(report.score[task.case_key].tests_status.PASS_TO_PASS.failure, ["t::c"]);
+});
+
+test("pytest parser strips ANSI colour codes and restores astropy-14598 scoring", () => {
+  const adapter = getDatasetAdapter("swebench");
+  const output = readFileSync(
+    new URL("../fixtures/runner/pytest-astropy-14598-ansi.log", import.meta.url),
+    "utf8",
+  );
+  assert.match(output, /\x1b\[32mPASSED/);
+  const task = {
+    case_key: "astropy__astropy-14598",
+    repo: "astropy/astropy",
+    expected_metrics: {
+      fail_to_pass: [
+        "astropy/io/fits/tests/test_header.py::TestHeaderFunctions::test_long_string_value_with_quotes",
+      ],
+      pass_to_pass: [
+        "astropy/io/fits/tests/test_header.py::TestRecordValuedKeywordCards::test_fitsheader_table_feature",
+      ],
+    },
+  };
+  const report = adapter.parseReport(task, output, { exitStatus: 1 });
+  assert.equal(report.resultStatus, "unresolved");
+  assert.deepEqual(
+    report.score[task.case_key].tests_status.FAIL_TO_PASS.failure,
+    task.expected_metrics.fail_to_pass,
+  );
+  assert.deepEqual(
+    report.score[task.case_key].tests_status.PASS_TO_PASS.success,
+    task.expected_metrics.pass_to_pass,
+  );
+});
+
+test("Django report parser tolerates ANSI colour codes", () => {
+  const adapter = getDatasetAdapter("swebench");
+  const task = djangoTask();
+  const output = [
+    "\x1b[32mtest_modelform_subclassed_model (model_forms.tests.ModelOneToOneFieldTests) ... ok\x1b[0m",
+    "\x1b[32mtest_custom_callback (model_forms.tests.ModelFormBaseTest)\x1b[0m",
+    "\x1b[32mA custom formfield_callback is used if provided ... ok\x1b[0m",
+  ].join("\n");
+  const report = adapter.parseReport(task, output);
+  assert.equal(report.resultStatus, "resolved");
+  assert.deepEqual(
+    report.score[task.case_key].tests_status.FAIL_TO_PASS.success,
+    task.expected_metrics.fail_to_pass,
+  );
+  assert.deepEqual(
+    report.score[task.case_key].tests_status.PASS_TO_PASS.success,
+    task.expected_metrics.pass_to_pass,
+  );
+});
+
+test("scoring_failed diagnostics drop ANSI colour codes", () => {
+  const adapter = getDatasetAdapter("swebench");
+  const task = djangoTask();
+  assert.throws(
+    () =>
+      adapter.parseReport(task, "\x1b[31mERROR: file or directory not found\x1b[0m", {
+        exitStatus: 4,
+      }),
+    (error) => {
+      assert.match(error.message, /scoring_failed/);
+      assert.match(error.message, /ERROR: file or directory not found/);
+      assert.doesNotMatch(error.message, /\x1b\[/);
+      return true;
+    },
+  );
 });
 
 test("unparseable scoring output is a scoring failure, not a silent all-fail", () => {
