@@ -10,6 +10,7 @@ import {
   RuntimeArtifactError,
   fetchRuntimeArtifacts,
   installReferencesArtifacts,
+  rewriteInstallCommandForArtifacts,
 } from "../../runner/lib/runtime-artifacts.mjs";
 
 const PAYLOAD = Buffer.from("codespec-tarball-bytes");
@@ -45,6 +46,61 @@ test("install commands opt in by referencing ASSET_ARTIFACT_DIR", () => {
   assert.equal(installReferencesArtifacts('npm install -g "$ASSET_ARTIFACT_DIR/x.tgz"'), true);
   assert.equal(installReferencesArtifacts("npm ci && npm run build"), false);
   assert.equal(installReferencesArtifacts(null), false);
+});
+
+test("a legacy tarball URL is rewritten to prefer the local mount with a fallback", () => {
+  const command =
+    'npm install -g --prefix "$HOME" --no-audit --no-fund https://github.com/example/releases/download/v1/codespec-1.3.1.tgz';
+  const result = rewriteInstallCommandForArtifacts(command, [
+    { filename: "codespec-1.3.1.tgz", source: "internal" },
+  ]);
+  assert.equal(result.substitutions.length, 1);
+  assert.equal(result.substitutions[0].filename, "codespec-1.3.1.tgz");
+  assert.match(result.command, /^_asset_artifact_0="\/asset-artifacts\/codespec-1\.3\.1\.tgz"/);
+  assert.match(
+    result.command,
+    /\[ -f "\$_asset_artifact_0" \] \|\| _asset_artifact_0="https:\/\/github\.com\/example\/releases\/download\/v1\/codespec-1\.3\.1\.tgz"/,
+  );
+  assert.match(
+    result.command,
+    /npm install -g --prefix "\$HOME" --no-audit --no-fund "\$_asset_artifact_0"$/,
+  );
+});
+
+test("a rewrite inside double quotes stays one shell word", () => {
+  const command = 'npm install -g "https://example.test/codespec-1.3.1.tgz"';
+  const result = rewriteInstallCommandForArtifacts(command, [
+    { filename: "codespec-1.3.1.tgz", source: "public" },
+  ]);
+  assert.equal(result.substitutions.length, 1);
+  assert.match(result.command, /npm install -g ""\$_asset_artifact_0""$/);
+});
+
+test("single-quoted URLs and commands already using the mount are left alone", () => {
+  const singleQuoted =
+    "npm install -g 'https://example.test/codespec-1.3.1.tgz'";
+  const first = rewriteInstallCommandForArtifacts(singleQuoted, [
+    { filename: "codespec-1.3.1.tgz", source: "internal" },
+  ]);
+  assert.equal(first.command, singleQuoted);
+  assert.equal(first.substitutions.length, 0);
+
+  const explicit =
+    'tarball="$ASSET_ARTIFACT_DIR/codespec-1.3.1.tgz"\n[ -f "$tarball" ] || tarball="https://example.test/codespec-1.3.1.tgz"\nnpm install -g "$tarball"';
+  const second = rewriteInstallCommandForArtifacts(explicit, [
+    { filename: "codespec-1.3.1.tgz", source: "internal" },
+  ]);
+  assert.equal(second.command, explicit);
+  assert.equal(second.substitutions.length, 0);
+});
+
+test("an unrelated URL is not rewritten", () => {
+  const command = 'npm install -g https://example.test/other-2.0.0.tgz';
+  const result = rewriteInstallCommandForArtifacts(command, [
+    { filename: "codespec-1.3.1.tgz", source: "internal" },
+  ]);
+  assert.equal(result.command, command);
+  assert.equal(result.substitutions.length, 0);
 });
 
 test("internal URL downloads, verifies and exposes a readable mount", async () => {

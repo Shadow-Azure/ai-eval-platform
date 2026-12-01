@@ -51,13 +51,13 @@ CLI 生成型资产源的 install 命令从私有 OSS 安装 CLI，避免每个�
 [{"filename":"codespec-1.3.1.tgz","sha256":"<sha256>","url":"https://github.com/.../codespec-1.3.1.tgz"}]
 ```
 
-部署流水线的 `runner-cache` 作业按 sha256 缓存为 `runtime-artifacts/<sha256>/<filename>`，API 为安装任务签发内网 presigned URL，外网固定 Runner 使用同一响应的公网回退。资产源 install 命令引用 `$ASSET_ARTIFACT_DIR`：
+部署流水线的 `runner-cache` 作业按 sha256 缓存为 `runtime-artifacts/<sha256>/<filename>`，API 为安装任务签发内网 presigned URL，外网固定 Runner 使用同一响应的公网回退。Runner 对可能使用制品的 install 任务校验 sha256 并只读挂载该目录，资产源 install 命令显式引用 `$ASSET_ARTIFACT_DIR`：
 
 ```sh
 npm install -g "$ASSET_ARTIFACT_DIR/codespec-1.3.1.tgz"
 ```
 
-Runner 校验 sha256 后只读挂载该目录；install 的瞬态失败最多重试 3 次（5s/15s 退避、每次 180 秒，单次上限可用 `REAL_TASK_ASSET_INSTALL_TIMEOUT_MS` 覆盖），确定性错误立即失败。单独预热或核对对象时运行 `python scripts/cache-runtime-artifacts.py`（使用与 API 相同的 `S3_*` 环境变量）。更新 CLI 时提升版本或文件名，不覆盖旧 key。
+仍直接写 GitHub release URL 的旧命令不需要改数据：Runner 会把与制品同名的 tarball URL 改写为优先使用挂载，缓存缺失或下载失败时回退原 URL。install 阶段默认使用 `https://registry.npmmirror.com` 拉取依赖，可用 `REAL_TASK_ASSET_NPM_REGISTRY` 覆盖；瞬态失败最多重试 3 次（5s/15s 退避、每次 180 秒，单次上限可用 `REAL_TASK_ASSET_INSTALL_TIMEOUT_MS` 覆盖），确定性错误立即失败。资产源页面按 `RUNTIME_ARTIFACTS` 是否配置、命令是否引用 `$ASSET_ARTIFACT_DIR` 或包含同名制品给出命中/回源提示。确认命中看 Runner 日志 `asset_artifacts_ready`（`cache=oss`、`install_command_rewritten`）与 case trace 的 `diagnostics/asset-artifacts.json`。单独预热或核对对象时运行 `python scripts/cache-runtime-artifacts.py`（使用与 API 相同的 `S3_*` 环境变量）。更新 CLI 时提升版本或文件名，不覆盖旧 key。
 
 ## 数据集镜像自动准备 Worker
 

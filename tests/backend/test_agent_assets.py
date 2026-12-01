@@ -198,6 +198,32 @@ def test_create_scan_and_tree_roundtrip(
     assert refreshed["status"] == "requires_setup"
 
 
+def test_source_response_exposes_runtime_artifact_cache_status(
+    client: TestClient, seeded: Session, configure_settings
+) -> None:
+    digest = "a" * 64
+    configure_settings(
+        RUNTIME_ARTIFACTS=json.dumps(
+            [
+                {
+                    "filename": "codespec-1.3.1.tgz",
+                    "sha256": digest,
+                    "url": "https://github.com/example/codespec-1.3.1.tgz",
+                }
+            ]
+        )
+    )
+    source = create_source(client)
+    assert source["runtime_artifact_cache"] == {
+        "configured": True,
+        "filenames": ["codespec-1.3.1.tgz"],
+    }
+
+    configure_settings(RUNTIME_ARTIFACTS="")
+    refreshed = client.get(f"/api/v1/agent-asset-sources/{source['id']}").json()
+    assert refreshed["runtime_artifact_cache"] == {"configured": False, "filenames": []}
+
+
 def _install_repo(monkeypatch: pytest.MonkeyPatch, files: dict[str, bytes]) -> FakeRepo:
     repo = FakeRepo(files=files)
     factory = lambda token=None, **_kwargs: FakeGitHubClient(repo, token)  # noqa: E731

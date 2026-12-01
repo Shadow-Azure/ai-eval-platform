@@ -174,6 +174,25 @@ def presign_runtime_artifacts(settings: Settings) -> list[dict]:
     return descriptors
 
 
+def runtime_artifact_cache_status(settings: Settings) -> dict:
+    """Console-facing cache state for the asset-source page.
+
+    The runner can only mount a declared artifact. Returning the configured
+    filenames lets the UI tell an operator whether an install command can hit
+    the cache (explicit ``$ASSET_ARTIFACT_DIR`` or a matching tarball URL) or
+    will keep downloading from GitHub/npm.
+    """
+
+    try:
+        artifacts = parse_runtime_artifacts(settings.runtime_artifacts)
+    except RuntimeArtifactError as error:
+        return {"configured": False, "filenames": [], "error": str(error)}
+    return {
+        "configured": bool(artifacts),
+        "filenames": [artifact.filename for artifact in artifacts],
+    }
+
+
 def download_artifact(url: str, *, timeout: float = DOWNLOAD_TIMEOUT_SECONDS) -> bytes:
     """Read one upstream artifact with a hard byte cap."""
 
@@ -258,4 +277,5 @@ __all__ = [
     "parse_runtime_artifacts",
     "presign_runtime_artifacts",
     "presign_ttl_seconds",
+    "runtime_artifact_cache_status",
 ]

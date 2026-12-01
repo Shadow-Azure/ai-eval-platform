@@ -11,9 +11,14 @@
  * fallback for out-of-VPC fixed runners) in the task payload. The runner
  * downloads and verifies them before the container starts, mounts them
  * read-only at `/asset-artifacts` and exports `ASSET_ARTIFACT_DIR` to the
- * install command. An install command opts in by referencing
- * `$ASSET_ARTIFACT_DIR`; commands that do not (for example a CLI built from
- * the pinned source checkout) download nothing.
+ * install command.
+ *
+ * Issue #452: the mount is unconditional for an install task. A command that
+ * already references `$ASSET_ARTIFACT_DIR` uses the mount directly; a legacy
+ * command that still names the upstream tarball URL is rewritten to prefer the
+ * mounted file and fall back to that URL when the cache is unavailable. The
+ * rewrite keeps existing source configurations working without a database
+ * migration and never removes the public fallback.
  */
 import { createHash } from "node:crypto";
 import { chmodSync, mkdirSync, writeFileSync } from "node:fs";
@@ -38,6 +43,85 @@ export class RuntimeArtifactError extends Error {
 /** True when the administrator-authored install command expects the mount. */
 export function installReferencesArtifacts(command) {
   return typeof command === "string" && command.includes("ASSET_ARTIFACT_DIR");
+}
+
+const SAFE_URL_RE = /^https?:\/\/[^\s"'`\\$]+$/;
+
+function escapeRegExp(value) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/**
+ * Number of single quotes before `index`.
+ *
+ * Shell single quotes do not expand variables, so a URL inside them cannot be
+ * replaced by a local path variable. Counting the preceding quotes is enough
+ * to detect that context for the simple administrator-authored commands this
+ * runner accepts.
+ */
+function singleQuotesBefore(text, index) {
+  let count = 0;
+  for (let position = 0; position < index; position += 1) {
+    if (text[position] === "'") count += 1;
+  }
+  return count;
+}
+
+/**
+ * Issue #452: make a legacy install command use the mounted OSS artifact.
+ *
+ * The artifact list is platform-wide and the runner downloads it on the host,
+ * but #446 only did so when the frozen install command referenced
+ * `$ASSET_ARTIFACT_DIR`. Existing CLI asset sources still contain the GitHub
+ * release URL, so the cache was never used. Instead of requiring every source
+ * to be re-authored, replace a URL that ends with a declared artifact filename
+ * by a variable that prefers the local mount and falls back to the original
+ * URL when the file is absent.
+ *
+ * The replacement is deliberately quoted (`"$_asset_artifact_0"`) so it works
+ * both bare (the common `npm install -g <url>` form) and inside an existing
+ * double-quoted argument. A URL inside single quotes is left untouched, and a
+ * command that already references `$ASSET_ARTIFACT_DIR` is left untouched.
+ */
+export function rewriteInstallCommandForArtifacts(command, files) {
+  const text = typeof command === "string" ? command : "";
+  const entries = Array.isArray(files) ? files : [];
+  if (!text || entries.length === 0) return { command: text, substitutions: [] };
+  if (installReferencesArtifacts(text)) return { command: text, substitutions: [] };
+  let rewritten = text;
+  const prelude = [];
+  const substitutions = [];
+  entries.forEach((file, index) => {
+    const filename = typeof file?.filename === "string" ? file.filename : "";
+    if (!filename) return;
+    const pattern = new RegExp(
+      `https?://[^\\s"'\\\`\\\\$]*${escapeRegExp(filename)}(?:[?#][^\\s"'\\\`\\\\$]*)?`,
+      "g",
+    );
+    let fallbackUrl = null;
+    const updated = rewritten.replace(pattern, (url, offset) => {
+      if (singleQuotesBefore(rewritten, offset) % 2 === 1) return url;
+      if (!SAFE_URL_RE.test(url)) return url;
+      fallbackUrl ??= url;
+      return `"$_asset_artifact_${index}"`;
+    });
+    if (!fallbackUrl) return;
+    rewritten = updated;
+    prelude.push(
+      `_asset_artifact_${index}="${ASSET_ARTIFACT_DIR}/${filename}"`,
+      `[ -f "$_asset_artifact_${index}" ] || _asset_artifact_${index}="${fallbackUrl}"`,
+    );
+    substitutions.push({
+      filename,
+      fallback_url: fallbackUrl,
+      source: file.source ?? null,
+    });
+  });
+  if (substitutions.length === 0) return { command: text, substitutions: [] };
+  return {
+    command: `${prelude.join("\n")}\n${rewritten}`,
+    substitutions,
+  };
 }
 
 function normalizeArtifact(entry, index) {

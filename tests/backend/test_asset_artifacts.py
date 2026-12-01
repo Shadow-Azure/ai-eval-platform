@@ -10,6 +10,7 @@ import hashlib
 import json
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from types import SimpleNamespace
 
 import pytest
 from app.config import get_settings
@@ -66,6 +67,27 @@ def test_parse_runtime_artifacts_validates_and_deduplicates() -> None:
     ]:
         with pytest.raises(asset_artifacts.RuntimeArtifactError):
             asset_artifacts.parse_runtime_artifacts(invalid)
+
+
+def test_runtime_artifact_cache_status_reports_configured_filenames() -> None:
+    configured = asset_artifacts.runtime_artifact_cache_status(
+        SimpleNamespace(runtime_artifacts=json.dumps([descriptor()]))
+    )
+    assert configured == {"configured": True, "filenames": ["codespec-1.3.1.tgz"]}
+
+    empty = asset_artifacts.runtime_artifact_cache_status(
+        SimpleNamespace(runtime_artifacts="")
+    )
+    assert empty == {"configured": False, "filenames": []}
+
+    # A malformed deploy secret must not break the console; the UI needs the
+    # error to explain why installs keep downloading from GitHub.
+    broken = asset_artifacts.runtime_artifact_cache_status(
+        SimpleNamespace(runtime_artifacts="not-json")
+    )
+    assert broken["configured"] is False
+    assert broken["filenames"] == []
+    assert "不是合法 JSON" in broken["error"]
 
 
 def test_artifact_key_is_immutable_and_path_safe() -> None:

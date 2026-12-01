@@ -2343,6 +2343,7 @@ def source_dict(
     *,
     credential_mask: str | None = None,
     uses_platform_token: bool = False,
+    runtime_artifact_cache: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     scan = source.last_scan_json or {}
     return {
@@ -2356,6 +2357,8 @@ def source_dict(
         "selection_mode": source.selection_mode,
         "status": source.status,
         "runtime_prerequisites": source.runtime_prerequisites_json or {},
+        "runtime_artifact_cache": runtime_artifact_cache
+        or {"configured": False, "filenames": []},
         "load_test": load_test_view(source.load_test_json or {}),
         "last_scanned_commit": source.last_scanned_commit,
         "last_scan": scan,

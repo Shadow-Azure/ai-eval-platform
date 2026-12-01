@@ -47,6 +47,17 @@ export interface RuntimePrerequisites {
   runtime?: string;
 }
 
+/**
+ * Issue #452: platform artifact cache state for the asset-source page. The
+ * runner mounts a declared artifact for every install task; the filenames let
+ * the UI tell whether a legacy install command can be rewritten to the mount.
+ */
+export interface RuntimeArtifactCache {
+  configured: boolean;
+  filenames: string[];
+  error?: string;
+}
+
 export type LoadTestStatus = "untested" | "testing" | "passed" | "failed";
 
 export interface GeneratedAssetCounts {
@@ -92,6 +103,7 @@ export interface AssetSource {
   selection_mode: "directory" | "explicit";
   status: string;
   runtime_prerequisites: RuntimePrerequisites;
+  runtime_artifact_cache: RuntimeArtifactCache;
   load_test: AssetLoadTest;
   last_scanned_commit: string | null;
   last_scan: Partial<AssetScan> & { assets?: ScannedAsset[]; counts?: Record<AssetType, number> };
@@ -228,6 +240,17 @@ function parseRuntimePrerequisites(value: unknown): RuntimePrerequisites {
   };
 }
 
+function parseRuntimeArtifactCache(value: unknown): RuntimeArtifactCache {
+  const record = isRecord(value) ? value : {};
+  return {
+    configured: Boolean(record.configured),
+    filenames: Array.isArray(record.filenames)
+      ? record.filenames.filter((item): item is string => typeof item === "string")
+      : [],
+    error: optionalText(record.error) ?? undefined,
+  };
+}
+
 function parseLoadTest(raw: unknown): AssetLoadTest {
   const record = isRecord(raw) ? raw : {};
   const assets = Array.isArray(record.assets)
@@ -354,6 +377,7 @@ function parseSource(raw: unknown): AssetSource {
     selection_mode: raw.selection_mode === "explicit" ? "explicit" : "directory",
     status: text(raw.status, "unverified"),
     runtime_prerequisites: parseRuntimePrerequisites(runtimeRecord),
+    runtime_artifact_cache: parseRuntimeArtifactCache(raw.runtime_artifact_cache),
     load_test: parseLoadTest(raw.load_test ?? runtimeRecord.load_test),
     last_scanned_commit: optionalText(raw.last_scanned_commit),
     last_scan: {
