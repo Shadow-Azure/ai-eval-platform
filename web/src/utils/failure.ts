@@ -1,4 +1,4 @@
-import type { EvalFailure } from "../api/evaluations";
+import type { EvalFailure, FailureAttempt } from "../api/failure";
 
 /**
  * M8 (#375): one shared vocabulary for the console. The control plane stores
@@ -46,6 +46,7 @@ export interface FailureView {
   requestId: string | null;
   httpStatus: number | null;
   retryable: boolean | null;
+  attempts: FailureAttempt[];
   tone: "warning" | "error";
 }
 
@@ -73,6 +74,7 @@ export function failureView(
       requestId: failure.request_id,
       httpStatus: failure.http_status,
       retryable: failure.retryable,
+      attempts: failure.attempts ?? [],
       tone: RETRYABLE_TONE.has(failure.code) || failure.retryable === true ? "warning" : "error",
     };
   }
@@ -88,6 +90,7 @@ export function failureView(
     requestId: null,
     httpStatus: null,
     retryable: null,
+    attempts: [],
     tone: "error",
   };
 }

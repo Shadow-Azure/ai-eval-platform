@@ -668,7 +668,16 @@ async function realCase(
         `${JSON.stringify({ type: "trace.failed", code, phase, message, ...extra })}\n`,
       );
       console.error(JSON.stringify({ status: "case_failed", error_code: code, phase, retryable }));
-      const failure = buildFailureDetail({ code, message, phase, retryable });
+      // Issue #453: the structured per-attempt evidence belongs in the failure
+      // detail (and therefore the case drawer), not only in the diagnostic.
+      const attempts = Array.isArray(extra.attempts) ? extra.attempts : [];
+      const failure = buildFailureDetail({
+        code,
+        message,
+        phase,
+        retryable,
+        ...(attempts.length > 0 ? { extra: { attempts } } : {}),
+      });
       return {
         score: {
           [task.case_key]: {
@@ -896,7 +905,10 @@ async function realCase(
             {
               phase: error.phase ?? null,
               retryable: error.retryable === true,
-              extra: { stderr: (error.setupStderr || "").slice(-8000) },
+              extra: {
+                stderr: (error.setupStderr || "").slice(-8000),
+                attempts: Array.isArray(error.attemptDetails) ? error.attemptDetails : [],
+              },
             },
           );
         }
@@ -974,11 +986,15 @@ async function realCase(
           } catch (error) {
             const code = error.code || "asset_runtime_setup_failed";
             const message = `资产运行时前置失败：${error.message}`;
+            const attemptDetails = Array.isArray(error.attemptDetails)
+              ? error.attemptDetails
+              : [];
             const failure = buildFailureDetail({
               code,
               message,
               phase: error.phase ?? "install",
               retryable: error.retryable === true,
+              ...(attemptDetails.length > 0 ? { extra: { attempts: attemptDetails } } : {}),
             });
             console.error(message);
             writeDiagnostic(
@@ -989,6 +1005,7 @@ async function realCase(
                 code,
                 phase: error.phase ?? null,
                 message,
+                attempts: attemptDetails,
                 stderr: error.setupStderr ?? "",
               })}\n`,
             );
@@ -998,6 +1015,7 @@ async function realCase(
                 error_code: code,
                 phase: error.phase ?? null,
                 retryable: failure.retryable,
+                attempts: attemptDetails.length,
               }),
             );
             return {
