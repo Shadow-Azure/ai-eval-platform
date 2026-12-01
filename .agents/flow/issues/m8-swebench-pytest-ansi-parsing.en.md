@@ -6,7 +6,7 @@ English | [中文](m8-swebench-pytest-ansi-parsing.md)
 kind: issue
 milestone: m8
 priority: P2
-status: in-progress
+status: done
 scope:
   - .agents/flow/issues/m8-swebench-pytest-ansi-parsing.*
   - .agents/flow/issues/m8-asset-install-retry-oss-cache.*

@@ -1,5 +1,5 @@
 # 双语配对一致性记录（docs/i18n/README.md）：两侧在最后一次确认一致状态下的
 # git blob hash。两种语言同等权威；编辑任一侧后带上另一侧，然后重录：
 #   pnpm run record:i18n -- .agents/flow/issues/m8-swebench-pytest-ansi-parsing.md
-m8-swebench-pytest-ansi-parsing.md: ecd3cd573d9f256307d9486a5f392ae0255981a5
-m8-swebench-pytest-ansi-parsing.en.md: 856438595a128fc365c13c043521614692379ae2
+m8-swebench-pytest-ansi-parsing.md: aea64e2297dc379f8482fa3e2d2ed0c36a499222
+m8-swebench-pytest-ansi-parsing.en.md: 75b3a8e230f4e75bdf193e732a9788041a21d181
