@@ -87,6 +87,21 @@ test("a single-quoted URL is replaced as a whole quoted literal", () => {
   assert.match(result.command, /_asset_artifact_0="https:\/\/example\.test\/codespec-1\.3\.1\.tgz"/);
 });
 
+test("a single-quoted URL inside a double-quoted python -c keeps python quotes", () => {
+  const command =
+    "python3 -c \"import urllib.request as u; u.urlretrieve('https://nodejs.org/dist/v22.14.0/node-v22.14.0-linux-x64.tar.gz','$HOME/node.tar.gz')\"";
+  const result = rewriteInstallCommandForArtifacts(command, [
+    { filename: "node-v22.14.0-linux-x64.tar.gz", source: "internal" },
+  ]);
+  assert.equal(result.substitutions.length, 1);
+  assert.ok(
+    result.command.includes(
+      `u.urlretrieve('"$_asset_artifact_0"','$HOME/node.tar.gz')`,
+    ),
+    result.command,
+  );
+});
+
 test("a command already using the mount is left alone", () => {
   const explicit =
     'tarball="$ASSET_ARTIFACT_DIR/codespec-1.3.1.tgz"\n[ -f "$tarball" ] || tarball="https://example.test/codespec-1.3.1.tgz"\nnpm install -g "$tarball"';

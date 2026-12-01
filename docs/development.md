@@ -45,7 +45,7 @@ bash scripts/publish-dataset-image.sh swebench/sweb.eval.x86_64.astropy_1776_ast
 
 ## 运行时 CLI 制品缓存
 
-CLI 生成型资产源在冻结快照时自动缓存 install 命令里的归档 URL，避免每个用例回源 GitHub release。平台下载 tarball、按 sha256 写入私有 OSS（`runtime-artifacts/<sha256>/<filename>`），并把描述符冻结进快照；新增资产源不需要配置平台级清单或 GitHub Secret。
+CLI 生成型资产源在冻结快照时自动缓存 install 命令里的归档 URL，避免每个用例回源 GitHub release。平台下载 tarball、按 sha256 写入私有 OSS（`runtime-artifacts/<sha256>/<filename>`），并把描述符冻结进快照；新增资产源不需要配置平台级清单或 GitHub Secret。下载失败会记录一个 pending 快照，下次解析只重试缺失文件并生成成功快照。
 
 已冻结的旧快照不会自动回填；重新解析资产源会生成带 `runtime_artifacts` 的新快照。仍直接写 GitHub release URL 的 install 命令不需要改数据：Runner 会把同名 tarball URL 改写为优先使用挂载，缓存缺失或下载失败时回退原 URL。显式引用 `$ASSET_ARTIFACT_DIR` 的命令直接使用挂载：
 

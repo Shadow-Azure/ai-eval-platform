@@ -214,6 +214,7 @@ def cache_runtime_artifacts_from_command(
     *,
     prefix: str = RUNTIME_ARTIFACT_PREFIX,
     downloader: Callable[[str], bytes] | None = None,
+    skip_filenames: set[str] | None = None,
 ) -> tuple[list[dict], str | None]:
     """Mirror every archive URL in ``command`` into OSS and return descriptors.
 
@@ -226,10 +227,13 @@ def cache_runtime_artifacts_from_command(
     """
 
     download = downloader or download_artifact
+    skip = skip_filenames or set()
     entries: list[dict] = []
     errors: list[str] = []
-    seen_filenames: set[str] = set()
+    seen_filenames: set[str] = set(skip)
     for filename, url in extract_artifact_urls(command):
+        if filename in skip:
+            continue
         if filename in seen_filenames:
             errors.append(f"{filename}: 多个 URL 使用同一文件名")
             continue

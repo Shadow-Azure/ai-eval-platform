@@ -24,7 +24,7 @@ import pytest
 from app.config import get_settings
 from app.models import AgentAssetSnapshot, AgentAssetSource, Credential, EvalRun
 from app.seed import ensure_default_scope
-from app.services import agent_assets
+from app.services import agent_assets, asset_artifacts
 from app.services.git_client import TreeEntry
 from fastapi.testclient import TestClient
 from object_stub import StubObjectStore
@@ -286,6 +286,64 @@ def test_resolve_caches_the_install_command_tarball_without_a_global_manifest(
         payload = agent_assets.task_asset_payload(manifest, get_settings())
         assert payload["runtime_artifacts"][0]["key"] == f"runtime-artifacts/{digest}/codespec.tgz"
         assert payload["runtime_artifacts"][0]["url"].startswith("http://")
+    finally:
+        server.shutdown()
+        thread.join()
+
+
+def test_resolve_retries_a_failed_artifact_cache_once(
+    client: TestClient,
+    seeded: Session,
+    fake_git: FakeRepo,
+    asset_store,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _CliTarballHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        url = f"http://127.0.0.1:{server.server_address[1]}/codespec.tgz"
+        digest = hashlib.sha256(_CliTarballHandler.payload).hexdigest()
+        source = create_source(
+            client,
+            runtime_prerequisites={
+                "install_command": f'npm install -g --prefix "$HOME" {url}',
+                "init_command": "codespec init --tools claude",
+            },
+        )
+        real_download = asset_artifacts.download_artifact
+
+        def fail(_url: str) -> bytes:
+            raise asset_artifacts.RuntimeArtifactError("simulated GitHub reset")
+
+        monkeypatch.setattr(asset_artifacts, "download_artifact", fail)
+        first = client.post(
+            "/api/v1/agent-assets/resolve",
+            json={"source_id": source["id"], "paths": ["skills/brainstorming"]},
+        )
+        assert first.status_code == 201, first.text
+        pending = first.json()["snapshot"]
+        assert pending["manifest"]["runtime_artifacts"] == []
+        assert "simulated GitHub reset" in pending["manifest"]["runtime_artifacts_error"]
+
+        monkeypatch.setattr(asset_artifacts, "download_artifact", real_download)
+        second = client.post(
+            "/api/v1/agent-assets/resolve",
+            json={"source_id": source["id"], "paths": ["skills/brainstorming"]},
+        )
+        assert second.status_code == 201, second.text
+        retried = second.json()["snapshot"]
+        assert retried["id"] != pending["id"]
+        manifest = retried["manifest"]
+        assert manifest["runtime_artifacts_error"] is None
+        assert manifest["runtime_artifacts"] == [
+            {
+                "filename": "codespec.tgz",
+                "sha256": digest,
+                "key": f"runtime-artifacts/{digest}/codespec.tgz",
+                "upstream_url": url,
+            }
+        ]
     finally:
         server.shutdown()
         thread.join()

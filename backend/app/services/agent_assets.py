@@ -1598,6 +1598,7 @@ def _selection_digest(
     generated_files: dict[str, bytes] | None = None,
     source_mode: bool = False,
     runtime_artifact_urls: list[tuple[str, str]] | None = None,
+    runtime_artifact_cache_state: str | None = None,
 ) -> str:
     document: dict[str, Any] = {
         "commit": commit,
@@ -1626,6 +1627,12 @@ def _selection_digest(
             {"filename": filename, "url": url}
             for filename, url in sorted(runtime_artifact_urls)
         ]
+        # A failed artifact cache must retry on the next resolve. The pending
+        # digest identifies the error snapshot; the ok digest identifies the
+        # cache-backed one. Without this marker the first transient GitHub
+        # failure would be frozen forever and the runner would fall back.
+        if runtime_artifact_cache_state:
+            document["runtime_artifact_cache"] = runtime_artifact_cache_state
     payload = json.dumps(
         document,
         ensure_ascii=False,
@@ -2067,21 +2074,52 @@ def resolve_assets(
         source_mode = bool(runtime_prerequisites)
         install_command = str(runtime_prerequisites.get("install_command") or "")
         runtime_artifact_urls = extract_artifact_urls(install_command)
-        digest = _selection_digest(
+        digest_ok = _selection_digest(
             commit,
             runtime_key,
             selected,
             generated_files,
             source_mode=source_mode,
             runtime_artifact_urls=runtime_artifact_urls,
+            runtime_artifact_cache_state="ok" if runtime_artifact_urls else None,
         )
         existing = session.scalar(
             select(AgentAssetSnapshot).where(
                 AgentAssetSnapshot.tenant_id == str(DEFAULT_TENANT_ID),
                 AgentAssetSnapshot.source_id == source.id,
-                AgentAssetSnapshot.selection_digest == digest,
+                AgentAssetSnapshot.selection_digest == digest_ok,
             )
         )
+        pending: AgentAssetSnapshot | None = None
+        pending_digest: str | None = None
+        if existing is None and runtime_artifact_urls:
+            # Snapshots frozen before the ok/pending split have neither marker.
+            # A complete one is reusable; a partial/error one is the pending
+            # input for the retry below, so rollover does not re-download the
+            # already cached files.
+            legacy_digest = _selection_digest(
+                commit,
+                runtime_key,
+                selected,
+                generated_files,
+                source_mode=source_mode,
+                runtime_artifact_urls=runtime_artifact_urls,
+            )
+            legacy = session.scalar(
+                select(AgentAssetSnapshot).where(
+                    AgentAssetSnapshot.tenant_id == str(DEFAULT_TENANT_ID),
+                    AgentAssetSnapshot.source_id == source.id,
+                    AgentAssetSnapshot.selection_digest == legacy_digest,
+                )
+            )
+            if legacy is not None:
+                legacy_manifest = legacy.manifest_json or {}
+                legacy_artifacts = legacy_manifest.get("runtime_artifacts")
+                if legacy_manifest.get("runtime_artifacts_error"):
+                    pending = legacy
+                    pending_digest = legacy_digest
+                elif legacy_artifacts:
+                    existing = legacy
         if existing is not None:
             # A repeated resolve is still a successful scan: keep the source
             # view consistent even when no new bundle is written.
@@ -2091,6 +2129,24 @@ def resolve_assets(
             session.commit()
             return existing, snapshot_assets(session, existing.id), False
 
+        if pending is None and runtime_artifact_urls:
+            pending_digest = _selection_digest(
+                commit,
+                runtime_key,
+                selected,
+                generated_files,
+                source_mode=source_mode,
+                runtime_artifact_urls=runtime_artifact_urls,
+                runtime_artifact_cache_state="pending",
+            )
+            pending = session.scalar(
+                select(AgentAssetSnapshot).where(
+                    AgentAssetSnapshot.tenant_id == str(DEFAULT_TENANT_ID),
+                    AgentAssetSnapshot.source_id == source.id,
+                    AgentAssetSnapshot.selection_digest == pending_digest,
+                )
+            )
+
         snapshot_id = new_id()
         store = object_store or _object_store(settings)
         runtime_artifacts: list[dict] = []
@@ -2098,13 +2154,38 @@ def resolve_assets(
         if source_mode and runtime_artifact_urls:
             # Issue #452 follow-up: mirror the CLI tarball named by this
             # source's own install command, so a new evolution object needs no
-            # platform-wide GitHub Secret. A failed download still creates the
-            # snapshot; the runner keeps the original URL fallback.
-            runtime_artifacts, runtime_artifacts_error = cache_runtime_artifacts_from_command(
+            # platform-wide GitHub Secret. A failed download records a pending
+            # snapshot; the next resolve retries only the missing files.
+            existing_entries: list[dict] = []
+            if pending is not None:
+                existing_entries = [
+                    entry
+                    for entry in (pending.manifest_json or {}).get("runtime_artifacts") or []
+                    if isinstance(entry, dict)
+                ]
+            existing_filenames = {
+                str(entry.get("filename"))
+                for entry in existing_entries
+                if entry.get("filename")
+            }
+            new_entries, runtime_artifacts_error = cache_runtime_artifacts_from_command(
                 store,
                 install_command,
                 prefix=settings.runtime_artifact_prefix,
+                skip_filenames=existing_filenames,
             )
+            runtime_artifacts = existing_entries + new_entries
+            if pending is not None and runtime_artifacts_error:
+                # The retry failed again: reuse the pending snapshot rather
+                # than creating one duplicate per resolve.
+                source.last_scanned_commit = commit
+                source.status = _source_status(source, scan.assets)
+                source.last_scan_json = _scan_payload(scan, ref)
+                session.commit()
+                return pending, snapshot_assets(session, pending.id), False
+            digest = digest_ok if runtime_artifacts_error is None else pending_digest
+        else:
+            digest = digest_ok
         # M8-22: a source with administrator-configured install/init commands is
         # a CLI-generated source. Its generated `.claude` tree depends on the
         # selected ref, so evaluation must rebuild it from the resolved commit

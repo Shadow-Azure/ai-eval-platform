@@ -45,7 +45,7 @@ The object key defaults to `dataset-images/<sha256 of the image reference>.tar.g
 
 ## Runtime CLI artifact cache
 
-A CLI-generated asset source caches the archive URL in its install command when the snapshot freezes, instead of reaching a GitHub release from every case. The platform downloads the tarball, writes it to private OSS by sha256 (`runtime-artifacts/<sha256>/<filename>`) and freezes the descriptor in the snapshot; a new asset source needs no platform-wide manifest or GitHub Secret.
+A CLI-generated asset source caches the archive URL in its install command when the snapshot freezes, instead of reaching a GitHub release from every case. The platform downloads the tarball, writes it to private OSS by sha256 (`runtime-artifacts/<sha256>/<filename>`) and freezes the descriptor in the snapshot; a new asset source needs no platform-wide manifest or GitHub Secret. A failed download records a pending snapshot, and the next resolve retries only the missing files and produces a successful snapshot.
 
 An already-frozen old snapshot is not backfilled automatically; re-resolving the asset source creates a new snapshot with `runtime_artifacts`. A legacy command that still writes the GitHub release URL needs no data change: the runner rewrites a same-name tarball URL to prefer the mount, falling back to the original URL when the cache is missing or its download fails. A command that references `$ASSET_ARTIFACT_DIR` uses the mount directly:
 
