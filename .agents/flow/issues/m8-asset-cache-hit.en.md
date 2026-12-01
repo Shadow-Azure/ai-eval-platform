@@ -10,6 +10,7 @@ status: in-progress
 scope:
   - .agents/flow/issues/m8-asset-cache-hit.*
   - .agents/flow/issues/m8-asset-install-retry-oss-cache.*
+  - .agents/flow/issues/m8-resolve-rate-valid-metric.*
   - backend/app/api/agent_assets.py
   - backend/app/services/agent_assets.py
   - backend/app/services/asset_artifacts.py

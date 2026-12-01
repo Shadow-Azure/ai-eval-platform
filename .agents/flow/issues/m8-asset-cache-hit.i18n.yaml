@@ -1,5 +1,5 @@
 # 双语配对一致性记录（docs/i18n/README.md）：两侧在最后一次确认一致状态下的
 # git blob hash。两种语言同等权威；编辑任一侧后带上另一侧，然后重录：
 #   pnpm run record:i18n -- .agents/flow/issues/m8-asset-cache-hit.md
-m8-asset-cache-hit.md: 09ae61455c474343589fc255539be3920fd18f65
-m8-asset-cache-hit.en.md: fe6f7098cb0335c0bf46f00885a37547b4e9d57a
+m8-asset-cache-hit.md: 25003a909ea384dc33cee5a2ad64f60c6bf152aa
+m8-asset-cache-hit.en.md: 74778ffc124f9002c2d4e15be87f4239c5065e73
