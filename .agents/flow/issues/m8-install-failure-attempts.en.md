@@ -11,6 +11,7 @@ scope:
   - .agents/flow/issues/m8-install-failure-attempts.*
   - backend/app/scoring/swebench.py
   - docs/**
+  - plans/**
   - runner-contract/**
   - runner/**
   - tests/backend/**
