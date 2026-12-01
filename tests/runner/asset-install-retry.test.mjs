@@ -127,10 +127,139 @@ test("exhausted transient attempts carry every stderr and a retryable code", asy
       assert.match(error.setupStderr, /--- 第 1 次尝试 ---\nstderr-1/);
       assert.match(error.setupStderr, /stderr-2/);
       assert.match(error.setupStderr, /stderr-3/);
+      assert.deepEqual(error.attemptDetails, [
+        {
+          attempt: 1,
+          transient: true,
+          code: "E503",
+          summary: "[E503] npm error code E503 (attempt 1) — stderr-1",
+        },
+        {
+          attempt: 2,
+          transient: true,
+          code: "E503",
+          summary: "[E503] npm error code E503 (attempt 2) — stderr-2",
+        },
+        {
+          attempt: 3,
+          transient: true,
+          code: "E503",
+          summary: "[E503] npm error code E503 (attempt 3) — stderr-3",
+        },
+      ]);
       return true;
     },
   );
   assert.deepEqual(errors, [1, 2, 3]);
+});
+
+test("a mixed window keeps each attempt's code and classifies as transient", async () => {
+  const attempts = [];
+  await assert.rejects(
+    runAssetInstallWithRetry({
+      runAttempt: async ({ attempt }) => {
+        attempts.push(attempt);
+        if (attempt === 1) {
+          throw Object.assign(new Error("资产 install 执行失败：docker 执行失败：spawnSync docker ETIMEDOUT"), {
+            setupStderr: "",
+          });
+        }
+        throw Object.assign(
+          new Error("资产 install 退出码 1：npm error code E404\nnpm error 404 Not Found - GET https://github.com/x/codespec.tgz"),
+          {
+            setupStderr:
+              "npm error code E404\nnpm error 404 Not Found - GET https://github.com/x/codespec.tgz\n" +
+              "npm error A complete log of this run can be found in: /root/.npm/_logs/debug.log",
+          },
+        );
+      },
+      sleep: async () => {},
+      attempts: 3,
+      sourceCli: true,
+    }),
+    (error) => {
+      assert.equal(error.code, "asset_source_install_transient");
+      assert.equal(error.transient, true);
+      assert.equal(error.retryable, true);
+      assert.equal(error.attempts, 2);
+      assert.equal(error.attemptDetails.length, 2);
+      assert.deepEqual(
+        error.attemptDetails.map(({ attempt, transient, code }) => ({ attempt, transient, code })),
+        [
+          { attempt: 1, transient: true, code: "ETIMEDOUT" },
+          { attempt: 2, transient: false, code: "E404" },
+        ],
+      );
+      assert.match(error.attemptDetails[0].summary, /ETIMEDOUT/);
+      assert.match(error.attemptDetails[1].summary, /E404/);
+      assert.match(error.attemptDetails[1].summary, /404 Not Found/);
+      assert.doesNotMatch(error.attemptDetails[1].summary, /A complete log/);
+      assert.match(error.message, /任一次瞬态/);
+      assert.match(error.message, /第 1 次/);
+      assert.match(error.message, /第 2 次/);
+      assert.match(error.message, /\[E404\]/);
+      return true;
+    },
+  );
+  assert.deepEqual(attempts, [1, 2], "the deterministic attempt fails fast, no third try");
+});
+
+test("a single deterministic attempt exposes its real npm code, not the log path", async () => {
+  await assert.rejects(
+    runAssetInstallWithRetry({
+      runAttempt: async () => {
+        throw Object.assign(
+          new Error("资产 install 退出码 1：npm error code E404"),
+          {
+            setupStderr:
+              "npm error code E404\nnpm error 404 Not Found - GET https://github.com/x/codespec.tgz\n" +
+              "npm error A complete log of this run can be found in: /root/.npm/_logs/debug.log",
+          },
+        );
+      },
+      attempts: 3,
+      sourceCli: true,
+    }),
+    (error) => {
+      assert.equal(error.code, "asset_source_install_failed");
+      assert.equal(error.retryable, false);
+      assert.equal(error.attempts, 1);
+      assert.deepEqual(error.attemptDetails, [
+        {
+          attempt: 1,
+          transient: false,
+          code: "E404",
+          summary:
+            "[E404] npm error code E404 — npm error 404 Not Found - GET https://github.com/x/codespec.tgz",
+        },
+      ]);
+      assert.match(error.message, /\[E404\]/);
+      assert.doesNotMatch(error.message, /A complete log/);
+      return true;
+    },
+  );
+});
+
+test("a single ETIMEDOUT attempt is transient and records the spawn error code", async () => {
+  await assert.rejects(
+    runAssetInstallWithRetry({
+      runAttempt: async () => {
+        throw Object.assign(
+          new Error("资产 install 执行失败：docker 执行失败：spawnSync docker ETIMEDOUT"),
+          { setupStderr: "" },
+        );
+      },
+      attempts: 1,
+      sourceCli: true,
+    }),
+    (error) => {
+      assert.equal(error.code, "asset_source_install_transient");
+      assert.equal(error.retryable, true);
+      assert.equal(error.attemptDetails[0].code, "ETIMEDOUT");
+      assert.equal(error.attemptDetails[0].transient, true);
+      return true;
+    },
+  );
 });
 
 test("a deterministic failure fails fast without cleanup or sleep", async () => {

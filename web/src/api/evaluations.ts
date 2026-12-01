@@ -1,4 +1,7 @@
 import { ApiError, notifyUnauthorized } from "./types";
+import { parseFailure, type EvalFailure } from "./failure";
+
+export { parseFailure, type EvalFailure, type FailureAttempt } from "./failure";
 
 export type EvaluationStatus =
   | "preparing"
@@ -116,28 +119,6 @@ export interface CaseTestSummary {
   error: number;
   f2p_failed: number;
   p2p_failed: number;
-}
-
-export interface EvalFailure {
-  code: string;
-  message: string | null;
-  phase: string | null;
-  request_id: string | null;
-  http_status: number | null;
-  retryable: boolean | null;
-}
-
-/** M8 (#375): structured terminal failure persisted by the control plane. */
-export function parseFailure(value: unknown): EvalFailure | null {
-  if (!isRecord(value) || typeof value.code !== "string" || !value.code) return null;
-  return {
-    code: value.code,
-    message: readOptionalString(value.message),
-    phase: readOptionalString(value.phase),
-    request_id: readOptionalString(value.request_id),
-    http_status: typeof value.http_status === "number" ? value.http_status : null,
-    retryable: typeof value.retryable === "boolean" ? value.retryable : null,
-  };
 }
 
 export interface EvaluationCase {
