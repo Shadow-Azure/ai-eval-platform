@@ -513,18 +513,21 @@ def ensure_preparation_images(
     settings: Settings | None = None,
     *,
     enqueue: bool = True,
+    recheck: bool = True,
 ) -> dict | None:
     """Re-check and optionally enqueue the images frozen on a preparation.
 
     Legacy snapshots (created before the ``image_refs`` key existed) return
     ``None``; callers treat that as "no images, ready" and keep the previous
-    launch behaviour.
+    launch behaviour. ``recheck=False`` reads the ledger only; the template
+    launch passes it because ``build_preparation`` just performed the HEAD
+    round (issue #467), while a later create still re-checks by default.
     """
 
     refs = snapshot_image_refs(preparation)
     if refs is None:
         return None
-    return readiness(session, refs, settings, recheck=True, enqueue=enqueue)
+    return readiness(session, refs, settings, recheck=recheck, enqueue=enqueue)
 
 
 def retry_preparation_images(

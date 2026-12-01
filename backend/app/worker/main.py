@@ -27,6 +27,7 @@ from ..models import Outbox
 from ..services import (
     capacity_control,
     dispatcher,
+    eval_launches,
     lifecycle,
     reaper,
     reconciler,
@@ -129,6 +130,18 @@ def self_evolution_enqueue_once(session: Session, *, now=None) -> int:
     )
 
 
+def launch_recovery_once(session: Session, *, now=None) -> int:
+    """M10 (#467): fail launches whose background task vanished.
+
+    The launch executor runs in the API process; a deploy/restart can kill it
+    between the fast 202 and run creation. The worker marks those rows failed
+    with ``launch_worker_lost`` (retryable) instead of leaving the modal
+    spinning forever. Recovery never silently retries: the user decides.
+    """
+
+    return eval_launches.fail_stale_launches(session, now=now)
+
+
 def _handle_signal(_signum: int, _frame: FrameType | None) -> None:
     global _STOP
     _STOP = True
@@ -177,6 +190,17 @@ def main() -> int:
                 )
         except Exception as exc:  # pragma: no cover - retried on the next loop
             print(f"worker: dispatch failed: {exc}", flush=True)
+        try:
+            with SessionLocal() as session:
+                recovered_launches = launch_recovery_once(session)
+            if recovered_launches:
+                print(
+                    "worker: launch recovery "
+                    f"failed={recovered_launches}",
+                    flush=True,
+                )
+        except Exception as exc:  # pragma: no cover - retried on the next loop
+            print(f"worker: launch recovery failed: {exc}", flush=True)
         try:
             with SessionLocal() as session:
                 reconciled = reconcile_once(session)

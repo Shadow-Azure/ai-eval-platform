@@ -318,6 +318,15 @@ class Settings(BaseSettings):
     # snapshot TTL to this longer value so the operator can confirm the launch
     # after the worker finishes instead of losing the snapshot mid-preparation.
     eval_preparation_image_ttl_seconds: int = 3600
+    # M10 (#467): the async launch job must leave the HTTP request quickly, but
+    # the background executor still needs an upper bound. Each phase checks the
+    # elapsed time before starting; exceeding the limit fails the launch with
+    # ``launch_timeout`` and ``retryable=true`` instead of holding a connection.
+    eval_launch_timeout_seconds: int = 600
+    # Recovery for a background task lost with its API process: the worker
+    # marks a launch stuck in a non-terminal phase longer than this as failed
+    # (``launch_worker_lost``) so the console can offer a retry.
+    eval_launch_stale_seconds: int = 1800
     # Execution policy bounds accepted by prepare/create. The wizard renders
     # these as field errors; the server is the authority (never a fake success).
     eval_min_case_timeout_seconds: int = 60

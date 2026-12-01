@@ -1,0 +1,5 @@
+# 双语配对一致性记录（docs/i18n/README.md）：两侧在最后一次确认一致状态下的
+# git blob hash。两种语言同等权威；编辑任一侧后带上另一侧，然后重录：
+#   pnpm run record:i18n -- .agents/flow/issues/m10-template-launch-progress.md
+m10-template-launch-progress.md: 75d005e4163a19604c1f3f07c414ba0650ddb973
+m10-template-launch-progress.en.md: 447b4dd7debe3003b008e54b7c800d4b5c2c70b9

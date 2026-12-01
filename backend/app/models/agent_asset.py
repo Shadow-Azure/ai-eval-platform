@@ -94,6 +94,12 @@ class AgentAssetSnapshot(Base, TimestampMixin):
     # Stable identity of (resolved commit + selected asset paths/types); a
     # repeated resolve returns this row instead of writing a second bundle.
     selection_digest: Mapped[str] = mapped_column(String(80), nullable=False)
+    # M10 (#467): request-level cache key. It identifies the *requested*
+    # selection (source + ref + resolved commit + runtime + paths/types +
+    # generated-source inputs) before the repository is scanned, so a repeated
+    # launch of the same template can return this snapshot without another
+    # tree/blob scan. NULL on rows created before this revision.
+    request_digest: Mapped[str | None] = mapped_column(String(80), nullable=True)
     tree_digest: Mapped[str] = mapped_column(String(80), nullable=False)
     bundle_key: Mapped[str] = mapped_column(String(500), nullable=False)
     bundle_digest: Mapped[str] = mapped_column(String(80), nullable=False)
@@ -119,6 +125,11 @@ class AgentAssetSnapshot(Base, TimestampMixin):
             ondelete="RESTRICT",
         ),
         CheckConstraint("selection_mode IN ('directory','explicit')", name="selection_mode"),
+        Index(
+            "ix_agent_asset_snapshot_source_request",
+            "source_id",
+            "request_digest",
+        ),
         Index("ix_agent_asset_snapshot_source_created", "source_id", "created_at"),
     )
 

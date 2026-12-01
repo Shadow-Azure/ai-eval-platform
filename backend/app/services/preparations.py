@@ -999,10 +999,17 @@ def consume_preparation(
     idempotency_key: str,
     created_by: str,
     name: str | None = None,
+    recheck_images: bool = True,
     settings: Settings | None = None,
     now: datetime | None = None,
 ) -> tuple[EvalRun, bool]:
-    """Create the run frozen by ``preparation_id``; replay-safe per key."""
+    """Create the run frozen by ``preparation_id``; replay-safe per key.
+
+    ``recheck_images=False`` is used by the template launch path, whose
+    ``build_preparation`` call performed the same HEAD check seconds earlier;
+    the ledger read still blocks on a non-ready image and enqueues the worker,
+    it just does not repeat the network round (issue #467).
+    """
 
     settings = settings or get_settings()
     now = _now(now)
@@ -1081,7 +1088,7 @@ def consume_preparation(
     # Return a distinct 503 naming that prerequisite instead of an endless
     # "preparing" 409 that invites repeated launches.
     image_readiness = image_artifacts.ensure_preparation_images(
-        session, preparation, settings, enqueue=True
+        session, preparation, settings, enqueue=True, recheck=recheck_images
     )
     if image_readiness is not None and not image_readiness["ready"]:
         session.commit()

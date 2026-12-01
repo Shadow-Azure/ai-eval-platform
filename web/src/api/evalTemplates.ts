@@ -164,12 +164,69 @@ export interface UpdateEvalTemplateRequest {
 }
 
 export interface LaunchTemplateResponse {
-  run_id: string;
+  /** Present on the legacy synchronous path and on a completed async replay. */
+  run_id?: string;
+  /** Present on the async path; poll ``progress_url`` until ``terminal``. */
+  launch_id?: string;
   template_id: string;
   status: string;
-  status_url: string;
-  result_url: string;
+  phase?: string;
+  progress_url?: string;
+  terminal?: boolean;
+  status_url?: string;
+  result_url?: string;
   created: boolean;
+  asset?: Record<string, unknown>;
+  warnings?: string[];
+}
+
+export type LaunchPhaseKey =
+  | "accepted"
+  | "resolving_assets"
+  | "checking_images"
+  | "creating_run"
+  | "done"
+  | "failed";
+
+export interface LaunchPhaseView {
+  key: LaunchPhaseKey;
+  label: string;
+  status: "pending" | "running" | "done" | "failed";
+  started_at: string | null;
+  finished_at: string | null;
+  duration_seconds: number | null;
+}
+
+export interface LaunchFailure {
+  code: string;
+  message: string;
+  retryable: boolean;
+  details: Record<string, unknown>;
+}
+
+export interface EvalLaunchProgress {
+  launch_id: string;
+  template_id: string;
+  template_version: number;
+  name: string | null;
+  created_by: string;
+  phase: LaunchPhaseKey;
+  status: LaunchPhaseKey;
+  terminal: boolean;
+  created: boolean;
+  elapsed_seconds: number;
+  progress_percent: number;
+  phases: LaunchPhaseView[];
+  error: LaunchFailure | null;
+  run_id: string | null;
+  status_url: string | null;
+  result_url: string | null;
+  progress_url: string;
+  created_at: string | null;
+  updated_at: string | null;
+  finished_at: string | null;
+  asset?: Record<string, unknown>;
+  warnings?: string[];
 }
 
 export interface EvalRunStatus {
@@ -468,26 +525,140 @@ export async function launchEvalTemplate(
   templateId: string,
   body: { name?: string; idempotency_key?: string },
   idempotencyKey?: string,
+  options: { async?: boolean } = {},
 ): Promise<LaunchTemplateResponse> {
   const payload = await request(`/api/v1/eval-templates/${templateId}/launch`, {
     method: "POST",
     headers: {
       "content-type": "application/json",
       ...(idempotencyKey ? { "Idempotency-Key": idempotencyKey } : {}),
+      // Issue #467: opt into the fast 202 + progress contract. Without this
+      // header the API keeps the synchronous contract for older clients.
+      ...(options.async ? { Prefer: "respond-async" } : {}),
     },
     body: JSON.stringify(body),
   });
-  if (!isRecord(payload) || typeof payload.run_id !== "string") {
+  if (!isRecord(payload)) {
+    throw new ApiError("控制面返回了无法识别的启动结果", { code: "invalid_response" });
+  }
+  const runId = typeof payload.run_id === "string" ? payload.run_id : undefined;
+  const launchId =
+    typeof payload.launch_id === "string" ? payload.launch_id : undefined;
+  if (!runId && !launchId) {
     throw new ApiError("控制面返回了无法识别的启动结果", { code: "invalid_response" });
   }
   return {
-    run_id: payload.run_id,
+    run_id: runId,
+    launch_id: launchId,
     template_id: text(payload.template_id) || templateId,
     status: text(payload.status),
-    status_url: text(payload.status_url),
-    result_url: text(payload.result_url),
+    phase: optionalText(payload.phase) ?? undefined,
+    progress_url: optionalText(payload.progress_url) ?? undefined,
+    terminal: typeof payload.terminal === "boolean" ? payload.terminal : undefined,
+    status_url: text(payload.status_url) || undefined,
+    result_url: text(payload.result_url) || undefined,
     created: payload.created !== false,
+    asset: isRecord(payload.asset) ? payload.asset : undefined,
+    warnings: Array.isArray(payload.warnings)
+      ? payload.warnings.filter((item): item is string => typeof item === "string")
+      : undefined,
   };
+}
+
+function parseLaunchPhases(value: unknown): LaunchPhaseView[] {
+  if (!Array.isArray(value)) return [];
+  return value
+    .filter(isRecord)
+    .map((item) => ({
+      key: (text(item.key) || "accepted") as LaunchPhaseKey,
+      label: text(item.label) || text(item.key),
+      status:
+        item.status === "running" ||
+        item.status === "done" ||
+        item.status === "failed"
+          ? item.status
+          : "pending",
+      started_at: optionalText(item.started_at),
+      finished_at: optionalText(item.finished_at),
+      duration_seconds:
+        typeof item.duration_seconds === "number" &&
+        Number.isFinite(item.duration_seconds)
+          ? item.duration_seconds
+          : null,
+    }));
+}
+
+function parseLaunchProgress(payload: unknown): EvalLaunchProgress {
+  if (!isRecord(payload) || typeof payload.launch_id !== "string") {
+    throw new ApiError("控制面返回了无法识别的启动进度", {
+      code: "invalid_response",
+    });
+  }
+  const error = isRecord(payload.error)
+    ? {
+        code: text(payload.error.code) || "launch_failed",
+        message: text(payload.error.message) || "启动失败",
+        retryable: payload.error.retryable === true,
+        details: isRecord(payload.error.details) ? payload.error.details : {},
+      }
+    : null;
+  return {
+    launch_id: payload.launch_id,
+    template_id: text(payload.template_id),
+    template_version:
+      typeof payload.template_version === "number"
+        ? payload.template_version
+        : 0,
+    name: optionalText(payload.name),
+    created_by: text(payload.created_by),
+    phase: (text(payload.phase) || "accepted") as LaunchPhaseKey,
+    status: (text(payload.status) || "accepted") as LaunchPhaseKey,
+    terminal: payload.terminal === true,
+    created: payload.created !== false,
+    elapsed_seconds:
+      typeof payload.elapsed_seconds === "number" &&
+      Number.isFinite(payload.elapsed_seconds)
+        ? payload.elapsed_seconds
+        : 0,
+    progress_percent:
+      typeof payload.progress_percent === "number" &&
+      Number.isFinite(payload.progress_percent)
+        ? payload.progress_percent
+        : 0,
+    phases: parseLaunchPhases(payload.phases),
+    error,
+    run_id: optionalText(payload.run_id),
+    status_url: optionalText(payload.status_url),
+    result_url: optionalText(payload.result_url),
+    progress_url: text(payload.progress_url),
+    created_at: optionalText(payload.created_at),
+    updated_at: optionalText(payload.updated_at),
+    finished_at: optionalText(payload.finished_at),
+    asset: isRecord(payload.asset) ? payload.asset : undefined,
+    warnings: Array.isArray(payload.warnings)
+      ? payload.warnings.filter((item): item is string => typeof item === "string")
+      : undefined,
+  };
+}
+
+export async function fetchEvalLaunch(
+  launchId: string,
+  signal?: AbortSignal,
+): Promise<EvalLaunchProgress> {
+  const payload = await request(`/api/v1/eval-launches/${launchId}`, { signal });
+  return parseLaunchProgress(payload);
+}
+
+export async function fetchActiveEvalLaunches(
+  templateId: string,
+  signal?: AbortSignal,
+): Promise<EvalLaunchProgress[]> {
+  const payload = await request(
+    `/api/v1/eval-launches?template_id=${encodeURIComponent(templateId)}&active=true&limit=5`,
+    { signal },
+  );
+  if (!isRecord(payload) || !Array.isArray(payload.items)) return [];
+  return payload.items.map(parseLaunchProgress);
 }
 
 export async function fetchEvalRunStatus(

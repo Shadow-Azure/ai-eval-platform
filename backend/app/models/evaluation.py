@@ -376,6 +376,94 @@ class EvalEvent(Base):
 
 
 PREPARATION_STATUSES = ("active", "consumed", "expired")
+# M10 (#467): the async launch job moves through these phases. The first four
+# are the user-visible steps of the launch modal; ``done`` and ``failed`` are
+# terminal. The string values double as the progress read model's phase field.
+LAUNCH_PHASES = (
+    "accepted",
+    "resolving_assets",
+    "checking_images",
+    "creating_run",
+    "done",
+    "failed",
+)
+LAUNCH_PHASE_LABELS = {
+    "accepted": "启动请求已受理",
+    "resolving_assets": "解析 Agent 资产",
+    "checking_images": "校验镜像与环境",
+    "creating_run": "创建评测并派发",
+}
+
+
+class EvalLaunch(Base, TimestampMixin):
+    """M10 (#467): one asynchronous template launch job.
+
+    The synchronous launch used to hold the HTTP request open while it
+    resolved assets, checked image readiness and created the run. A gateway
+    read timeout then answered 504 even though the work continued, leaving the
+    console unable to tell "not created" from "created but response lost".
+
+    ``EvalLaunch`` is the small durable hand-off between the fast 202 response
+    and the background executor: the API records the intent (idempotency key,
+    template version and request), returns ``launch_id``/``progress_url`` and
+    the worker advances ``phase`` per stage. The actual run still goes through
+    the existing prepare/create chain, so execution semantics do not change.
+    """
+
+    __tablename__ = "eval_launch"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    tenant_id: Mapped[str] = tenant_fk()
+    # The template is a plain id (like ``eval_run.template_id``) so deleting a
+    # template keeps the launch history readable; the executor re-reads it and
+    # fails explicitly when it vanished or changed version.
+    template_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True)
+    template_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    idempotency_key: Mapped[str] = mapped_column(String(128), nullable=False)
+    created_by: Mapped[str] = mapped_column(String(128), nullable=False)
+    name: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    # Only the launch request (name/override/lineage) is frozen here. Secrets
+    # are never copied: a reporting token is decrypted by the executor from the
+    # template row, exactly like the synchronous path.
+    request_json: Mapped[dict] = mapped_column(json_type(), default=dict, nullable=False)
+    phase: Mapped[str] = mapped_column(
+        String(24), nullable=False, default="accepted", server_default="accepted"
+    )
+    # {phase: {"started_at": iso, "finished_at": iso}}; the progress read model
+    # derives per-stage durations without a second table.
+    phase_timings_json: Mapped[dict] = mapped_column(
+        json_type(), default=dict, nullable=False
+    )
+    error_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    error_details_json: Mapped[dict] = mapped_column(
+        json_type(), default=dict, nullable=False
+    )
+    retryable: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="false"
+    )
+    run_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
+    asset_json: Mapped[dict] = mapped_column(json_type(), default=dict, nullable=False)
+    warnings_json: Mapped[list] = mapped_column(json_type(), default=list, nullable=False)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+    __table_args__ = (
+        UniqueConstraint(
+            "tenant_id",
+            "created_by",
+            "idempotency_key",
+            name="uq_eval_launch_idempotency",
+        ),
+        UniqueConstraint("tenant_id", "id", name="uq_eval_launch_tenant_id_id"),
+        CheckConstraint(_in_clause("phase", LAUNCH_PHASES), name="phase"),
+        Index(
+            "ix_eval_launch_tenant_phase_created",
+            "tenant_id",
+            "phase",
+            "created_at",
+        ),
+        Index("ix_eval_launch_template_created", "template_id", "created_at"),
+    )
 
 
 class EvalPreparation(Base, TimestampMixin):
