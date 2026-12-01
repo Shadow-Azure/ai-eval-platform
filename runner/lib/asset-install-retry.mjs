@@ -67,6 +67,13 @@ function attemptErrorCode(text) {
   return status ? `HTTP ${status}` : null;
 }
 
+function redactUrlQueries(text) {
+  // Presigned artifact URLs carry short-lived signatures in the query string.
+  // Keep the host/path for diagnosis but never copy the credentials into the
+  // case drawer or the HE report.
+  return String(text ?? "").replace(/(https?:\/\/[^\s"'<>）)]+)\?[^\s"'<>）)]*/gi, "$1");
+}
+
 function attemptSummaryText(text, code) {
   const lines = String(text ?? "")
     .split(/\r?\n/)
@@ -91,7 +98,7 @@ function attemptSummaryText(text, code) {
     picked.push(line);
     if (picked.length >= 2) break;
   }
-  const excerpt = picked.join(" — ") || "未知错误";
+  const excerpt = redactUrlQueries(picked.join(" — ") || "未知错误");
   const tag = code && code !== "unknown" ? `[${code}] ` : "";
   return oneLine(`${tag}${excerpt}`, MAX_ATTEMPT_SUMMARY_CHARS);
 }

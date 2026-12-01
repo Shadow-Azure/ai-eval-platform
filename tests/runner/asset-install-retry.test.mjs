@@ -240,6 +240,33 @@ test("a single deterministic attempt exposes its real npm code, not the log path
   );
 });
 
+test("attempt summaries keep the error code but redact presigned URL queries", async () => {
+  await assert.rejects(
+    runAssetInstallWithRetry({
+      runAttempt: async () => {
+        throw Object.assign(
+          new Error("资产 install 退出码 1：npm error code E403"),
+          {
+            setupStderr:
+              "npm error code E403\n" +
+              "npm error 403 Forbidden - GET https://oss.example.com/codespec.tgz?X-Amz-Signature=secret&Expires=1\n" +
+              "npm error A complete log of this run can be found in: /root/.npm/_logs/debug.log",
+          },
+        );
+      },
+      attempts: 1,
+      sourceCli: true,
+    }),
+    (error) => {
+      const summary = error.attemptDetails[0].summary;
+      assert.match(summary, /E403/);
+      assert.match(summary, /https:\/\/oss\.example\.com\/codespec\.tgz/);
+      assert.doesNotMatch(summary, /X-Amz-Signature|secret|Expires/);
+      return true;
+    },
+  );
+});
+
 test("a single ETIMEDOUT attempt is transient and records the spawn error code", async () => {
   await assert.rejects(
     runAssetInstallWithRetry({
