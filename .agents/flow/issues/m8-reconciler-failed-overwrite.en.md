@@ -9,6 +9,7 @@ priority: P2
 status: in-progress
 scope:
   - .agents/flow/issues/m8-reconciler-failed-overwrite.*
+  - .agents/flow/issues/m8-asset-install-retry-oss-cache.*
   - backend/app/services/case_attempts.py
   - backend/app/services/reconciler.py
   - tests/backend/**
