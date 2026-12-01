@@ -46,7 +46,13 @@ from ..models import AgentAsset, AgentAssetSnapshot, AgentAssetSource, Credentia
 from ..runtimes.base import AssetSnapshot
 from ..runtimes.claude_code import ClaudeCodeAdapter, get_runtime_adapter
 from ..secrets import SecretBoxError, get_secret_box, mask_secret
-from .asset_artifacts import RuntimeArtifactError, presign_runtime_artifacts
+from .asset_artifacts import (
+    RuntimeArtifactError,
+    cache_runtime_artifacts_from_command,
+    extract_artifact_urls,
+    presign_cached_artifacts,
+    presign_runtime_artifacts,
+)
 from .git_client import GitHubClient, TreeEntry, parse_repo_url
 from .object_store import ObjectStore, ObjectStoreError
 
@@ -1591,6 +1597,7 @@ def _selection_digest(
     assets: list[ScannedAsset],
     generated_files: dict[str, bytes] | None = None,
     source_mode: bool = False,
+    runtime_artifact_urls: list[tuple[str, str]] | None = None,
 ) -> str:
     document: dict[str, Any] = {
         "commit": commit,
@@ -1610,6 +1617,15 @@ def _selection_digest(
     # sources include this key, keeping command-less digests unchanged.
     if source_mode:
         document["source_mode"] = True
+    # Issue #452 follow-up: an artifact URL is part of the frozen preparation
+    # input. Including it means an old snapshot without a cached artifact no
+    # longer satisfies the same selection, so the next resolve creates a
+    # cache-backed snapshot once instead of silently reusing the legacy one.
+    if runtime_artifact_urls:
+        document["runtime_artifacts"] = [
+            {"filename": filename, "url": url}
+            for filename, url in sorted(runtime_artifact_urls)
+        ]
     payload = json.dumps(
         document,
         ensure_ascii=False,
@@ -2049,8 +2065,15 @@ def resolve_assets(
         selected = _merge_generated_assets(selected, generated_assets)
         runtime_prerequisites = dict(source.runtime_prerequisites_json or {})
         source_mode = bool(runtime_prerequisites)
+        install_command = str(runtime_prerequisites.get("install_command") or "")
+        runtime_artifact_urls = extract_artifact_urls(install_command)
         digest = _selection_digest(
-            commit, runtime_key, selected, generated_files, source_mode=source_mode
+            commit,
+            runtime_key,
+            selected,
+            generated_files,
+            source_mode=source_mode,
+            runtime_artifact_urls=runtime_artifact_urls,
         )
         existing = session.scalar(
             select(AgentAssetSnapshot).where(
@@ -2070,6 +2093,18 @@ def resolve_assets(
 
         snapshot_id = new_id()
         store = object_store or _object_store(settings)
+        runtime_artifacts: list[dict] = []
+        runtime_artifacts_error: str | None = None
+        if source_mode and runtime_artifact_urls:
+            # Issue #452 follow-up: mirror the CLI tarball named by this
+            # source's own install command, so a new evolution object needs no
+            # platform-wide GitHub Secret. A failed download still creates the
+            # snapshot; the runner keeps the original URL fallback.
+            runtime_artifacts, runtime_artifacts_error = cache_runtime_artifacts_from_command(
+                store,
+                install_command,
+                prefix=settings.runtime_artifact_prefix,
+            )
         # M8-22: a source with administrator-configured install/init commands is
         # a CLI-generated source. Its generated `.claude` tree depends on the
         # selected ref, so evaluation must rebuild it from the resolved commit
@@ -2165,6 +2200,11 @@ def resolve_assets(
             "runtime_setup": runtime_setup_view(
                 {"runtime_prerequisites": runtime_prerequisites, "load_test": load_test}
             ),
+            # Issue #452 follow-up: the artifact set is frozen with the source
+            # snapshot. The API presigns these immutable objects per task; no
+            # global RUNTIME_ARTIFACTS entry is required.
+            "runtime_artifacts": runtime_artifacts,
+            "runtime_artifacts_error": runtime_artifacts_error,
             # M8-22: the runner rebuilds a CLI-generated `.claude` tree from
             # this pinned source archive instead of injecting `files`. The
             # archive is served through a short-lived presigned URL at dispatch
@@ -2343,6 +2383,7 @@ def source_dict(
     *,
     credential_mask: str | None = None,
     uses_platform_token: bool = False,
+    runtime_artifact_cache: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     scan = source.last_scan_json or {}
     return {
@@ -2356,6 +2397,13 @@ def source_dict(
         "selection_mode": source.selection_mode,
         "status": source.status,
         "runtime_prerequisites": source.runtime_prerequisites_json or {},
+        "runtime_artifact_cache": runtime_artifact_cache
+        or {
+            "configured": False,
+            "filenames": [],
+            "mode": "none",
+            "explicit_mount": False,
+        },
         "load_test": load_test_view(source.load_test_json or {}),
         "last_scanned_commit": source.last_scanned_commit,
         "last_scan": scan,
@@ -2382,24 +2430,34 @@ def task_asset_payload(asset_snapshot: dict[str, Any] | None, settings: Settings
     # the runner can always check a single field before executing prerequisites.
     payload.setdefault("runtime_setup", {})
     payload.setdefault("source_mode", False)
-    # M8 (#446): CLI install commands can reference $ASSET_ARTIFACT_DIR. The
-    # artifact list is platform-wide (the operator publishes immutable objects
-    # through RUNTIME_ARTIFACTS), so only a task that actually runs an install
-    # command needs the presigned descriptors. A source-mode install always
-    # has one; the frozen-only path may carry the legacy field.
+    # Issue #452 follow-up: the artifact set frozen in the snapshot is
+    # authoritative. The platform presigns it per task, so a new asset source
+    # needs no platform-wide RUNTIME_ARTIFACTS entry. The global list remains a
+    # fallback for old snapshots and an optional operator prewarm.
     install_command = str(
         (payload.get("runtime_setup") or {}).get("install_command")
         or (payload.get("runtime_prerequisites") or {}).get("install_command")
         or ""
     ).strip()
     if install_command:
-        try:
-            artifacts = presign_runtime_artifacts(settings)
-        except RuntimeArtifactError as error:
-            payload["runtime_artifacts_error"] = str(error)
+        frozen_entries = payload.get("runtime_artifacts")
+        payload.pop("runtime_artifacts", None)
+        presigned: list[dict] = []
+        if isinstance(frozen_entries, list) and frozen_entries:
+            try:
+                presigned = presign_cached_artifacts(settings, frozen_entries)
+            except RuntimeArtifactError as error:
+                payload["runtime_artifacts_error"] = str(error)
+        if presigned:
+            payload["runtime_artifacts"] = presigned
         else:
-            if artifacts:
-                payload["runtime_artifacts"] = artifacts
+            try:
+                artifacts = presign_runtime_artifacts(settings)
+            except RuntimeArtifactError as error:
+                payload["runtime_artifacts_error"] = str(error)
+            else:
+                if artifacts:
+                    payload["runtime_artifacts"] = artifacts
     key = payload.get("bundle_key")
     source_key = payload.get("source_archive_key")
     if not key and not source_key:

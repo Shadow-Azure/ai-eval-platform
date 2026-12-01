@@ -45,19 +45,23 @@ bash scripts/publish-dataset-image.sh swebench/sweb.eval.x86_64.astropy_1776_ast
 
 ## 运行时 CLI 制品缓存
 
-CLI 生成型资产源的 install 命令从私有 OSS 安装 CLI，避免每个用例回源 GitHub release。制品清单写入 GitHub Secret `RUNTIME_ARTIFACTS`：
+CLI 生成型资产源在冻结快照时自动缓存 install 命令里的归档 URL，避免每个用例回源 GitHub release。平台下载 tarball、按 sha256 写入私有 OSS（`runtime-artifacts/<sha256>/<filename>`），并把描述符冻结进快照；新增资产源不需要配置平台级清单或 GitHub Secret。
 
-```json
-[{"filename":"codespec-1.3.1.tgz","sha256":"<sha256>","url":"https://github.com/.../codespec-1.3.1.tgz"}]
-```
-
-部署流水线的 `runner-cache` 作业按 sha256 缓存为 `runtime-artifacts/<sha256>/<filename>`，API 为安装任务签发内网 presigned URL，外网固定 Runner 使用同一响应的公网回退。资产源 install 命令引用 `$ASSET_ARTIFACT_DIR`：
+已冻结的旧快照不会自动回填；重新解析资产源会生成带 `runtime_artifacts` 的新快照。仍直接写 GitHub release URL 的 install 命令不需要改数据：Runner 会把同名 tarball URL 改写为优先使用挂载，缓存缺失或下载失败时回退原 URL。显式引用 `$ASSET_ARTIFACT_DIR` 的命令直接使用挂载：
 
 ```sh
 npm install -g "$ASSET_ARTIFACT_DIR/codespec-1.3.1.tgz"
 ```
 
-Runner 校验 sha256 后只读挂载该目录；install 的瞬态失败最多重试 3 次（5s/15s 退避、每次 180 秒，单次上限可用 `REAL_TASK_ASSET_INSTALL_TIMEOUT_MS` 覆盖），确定性错误立即失败。单独预热或核对对象时运行 `python scripts/cache-runtime-artifacts.py`（使用与 API 相同的 `S3_*` 环境变量）。更新 CLI 时提升版本或文件名，不覆盖旧 key。
+API 为快照制品签发内网 presigned URL，外网固定 Runner 使用同一响应的公网回退。install 阶段默认使用 `https://registry.npmmirror.com` 拉取依赖，可用 `REAL_TASK_ASSET_NPM_REGISTRY` 覆盖；瞬态失败最多重试 3 次（5s/15s 退避、每次 180 秒，单次上限可用 `REAL_TASK_ASSET_INSTALL_TIMEOUT_MS` 覆盖），确定性错误立即失败。资产源页面按 install 命令里是否含归档 URL 展示“将命中”或“无可缓存 URL”。确认命中看 Runner 日志 `asset_artifacts_ready`（`cache=oss`、`install_command_rewritten`）与 case trace 的 `diagnostics/asset-artifacts.json`。
+
+`RUNTIME_ARTIFACTS` 是可选的旧快照兜底与部署期预热清单，不是新资产源的前置条件：
+
+```json
+[{"filename":"codespec-1.3.1.tgz","sha256":"<sha256>","url":"https://github.com/.../codespec-1.3.1.tgz"}]
+```
+
+部署流水线的 `runner-cache` 作业只在配置该清单时按 sha256 预热 `runtime-artifacts/<sha256>/<filename>`；单独预热或核对对象时运行 `python scripts/cache-runtime-artifacts.py`（使用与 API 相同的 `S3_*` 环境变量）。更新 CLI 时提升版本或文件名，不覆盖旧 key。
 
 ## 数据集镜像自动准备 Worker
 

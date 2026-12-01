@@ -87,7 +87,7 @@ docker compose -f deploy/docker-compose.prod.yml logs --tail=100 proxy
 
 `/assets` 管理 GitHub 资产源：解析 Ref、识别 Skill（`SKILL.md` 目录）、Command 与 Subagent，并把选中资产冻结为不可变 OSS 包，记录 commit、tree digest、文件摘要与清单。评测引用冻结快照，无资产源则用内置能力；Runner 在隔离 HOME 中映射到 `.claude/`，不重新拉取分支，也不加载仓库或宿主其他资产。Git 令牌加密保存，页面只显示掩码。
 
-CLI 生成型资产源在快照里冻结 install/init 命令，install 命令可引用 `$ASSET_ARTIFACT_DIR`。平台把 `RUNTIME_ARTIFACTS` 声明的 CLI 制品按 sha256 镜像到私有 OSS（`runtime-artifacts/<sha256>/<文件名>`，部署流水线预热），安装任务下发内网 presigned URL，并为外网固定 Runner 附带公网回退；Runner 校验 sha256 后以只读卷挂载该目录。install 在容器内做 3 次有界重试（5s/15s 退避、每次 180 秒上限，仅 503、连接中断、空闲超时、DNS 与 docker 客户端超时），超时先清理残留 npm/curl；每次尝试记录 `attempt/transient/code/summary`（npm error code、HTTP 状态或 spawn 错误码），耗尽后任一次瞬态即按瞬态归类为 `asset_source_install_transient` 或 `asset_runtime_setup_transient`，确定性仍立即失败；失败详情、控制台与 HE 上报读同一份 `failure` 记录。
+CLI 生成型资产源在快照里冻结 install/init 命令。冻结快照时，平台从 install 命令里的归档 URL 自动下载 CLI 制品、按 sha256 镜像到私有 OSS（`runtime-artifacts/<sha256>/<文件名>`），并把制品描述符一起冻结进快照；安装任务只下发该快照制品的内网 presigned URL 和外网回退，新增资产源不需要修改平台级清单或 GitHub Secret。Runner 对可能使用制品的 install 任务校验 sha256 并以只读卷挂载该目录：命令引用 `$ASSET_ARTIFACT_DIR` 时直接使用挂载，仍指向同名 tarball URL 的旧命令会被改写为先取挂载，缓存缺失或下载失败时回退原 URL。install 阶段注入 npm 镜像（默认 `https://registry.npmmirror.com`）与快速失败参数，在容器内做 3 次有界重试（5s/15s 退避、每次 180 秒上限，仅 503、连接中断、空闲超时、DNS 与 docker 客户端超时），超时先清理残留 npm/curl；每次尝试记录 `attempt/transient/code/summary`（npm error code、HTTP 状态或 spawn 错误码），耗尽后任一次瞬态即按瞬态归类为 `asset_source_install_transient` 或 `asset_runtime_setup_transient`，确定性仍立即失败；失败详情、控制台与 HE 上报读同一份 `failure` 记录。资产源页面展示自动缓存状态与命中说明，case trace 记录 `asset_artifacts_ready`、制品来源与命令改写结果。`RUNTIME_ARTIFACTS` 仅作为旧快照兜底或部署期可选预热，不再是新资产源的前置配置。
 
 ## 轨迹采集
 

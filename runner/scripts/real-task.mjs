@@ -15,6 +15,7 @@ import {
   ASSET_ARTIFACT_DIR,
   fetchRuntimeArtifacts,
   installReferencesArtifacts,
+  rewriteInstallCommandForArtifacts,
 } from "../lib/runtime-artifacts.mjs";
 import {
   downloadSourceArchive,
@@ -410,13 +411,32 @@ function runtimeSetupFromSnapshot(assetSnapshot) {
  * mount (`ASSET_ARTIFACT_DIR`) and npm fast-fail settings, so a hung download
  * fails in ~60s instead of occupying the whole setup budget. The retry loop
  * passes a shorter per-attempt timeout; `init` keeps the full budget.
+ *
+ * Issue #452: the asset install also uses the same npm mirror as the runtime
+ * adapter. The cached tarball only covers the CLI package itself; its direct
+ * and transitive dependencies otherwise still hit the default public npm
+ * registry during every install.
  */
+const DEFAULT_ASSET_NPM_REGISTRY = "https://registry.npmmirror.com";
 const NPM_FAST_FAIL_ENV = [
   "NPM_CONFIG_FETCH_TIMEOUT=60000",
   "NPM_CONFIG_FETCH_RETRIES=2",
   "NPM_CONFIG_FETCH_RETRY_MINTIMEOUT=5000",
   "NPM_CONFIG_FETCH_RETRY_MAXTIMEOUT=20000",
 ];
+
+function assetNpmRegistry() {
+  const configured = process.env.REAL_TASK_ASSET_NPM_REGISTRY;
+  if (configured === undefined) return DEFAULT_ASSET_NPM_REGISTRY;
+  return String(configured).trim();
+}
+
+function assetInstallEnv() {
+  const values = [...NPM_FAST_FAIL_ENV];
+  const registry = assetNpmRegistry();
+  if (registry) values.push(`NPM_CONFIG_REGISTRY=${registry}`);
+  return values;
+}
 
 function runAssetCommand(
   agentName,
@@ -440,7 +460,7 @@ function runAssetCommand(
   const args = ["exec", "-u", "eval", "-e", "HOME=/home/eval", "-w", cwd];
   if (artifactDir) args.push("-e", `ASSET_ARTIFACT_DIR=${ASSET_ARTIFACT_DIR}`);
   if (phase === "install") {
-    for (const value of NPM_FAST_FAIL_ENV) args.push("-e", value);
+    for (const value of assetInstallEnv()) args.push("-e", value);
   }
   args.push(...egressArgs, agentName, "bash", "-lc", script);
   let result;
@@ -795,52 +815,127 @@ async function realCase(
       }
     }
     const runtimeSetup = runtimeSetupFromSnapshot(task.asset_snapshot);
-    // Issue #446: when the install command references $ASSET_ARTIFACT_DIR the
-    // platform has already mirrored the tarball into OSS and presigned one
-    // short-lived URL per case. Download and verify it on the runner host,
-    // then mount it read-only so the container never touches GitHub releases.
+    // Issue #446: the platform mirrors the CLI tarball into OSS and presigns a
+    // short-lived URL per case. Issue #452: download it whenever the command
+    // can consume an artifact (explicit `$ASSET_ARTIFACT_DIR` or a declared
+    // filename), not only when it mentions the variable. Existing asset
+    // sources still contain the GitHub release URL, so the runner rewrites a
+    // matching URL to prefer the mounted copy and keeps the public URL as the
+    // fallback when the cache is not configured or unavailable.
     let artifactFiles = [];
     let artifactArgs = [];
-    if (runtimeSetup?.install && installReferencesArtifacts(runtimeSetup.install)) {
+    let artifactRewrite = {
+      command: runtimeSetup?.install ?? "",
+      substitutions: [],
+    };
+    if (runtimeSetup?.install) {
       const artifacts = Array.isArray(task.asset_snapshot?.runtime_artifacts)
         ? task.asset_snapshot.runtime_artifacts
         : [];
+      const referencesArtifacts = installReferencesArtifacts(runtimeSetup.install);
+      const matchedArtifacts = artifacts.filter(
+        (artifact) =>
+          typeof artifact?.filename === "string" &&
+          artifact.filename.length > 0 &&
+          runtimeSetup.install.includes(artifact.filename),
+      );
+      if (artifacts.length > 0 && !referencesArtifacts && matchedArtifacts.length === 0) {
+        // A source-build install (for example `npm ci && npm run build`) does
+        // not use a published tarball. Never download a potentially large
+        // artifact set that the command cannot consume.
+        console.error(
+          JSON.stringify({
+            status: "asset_artifacts_unused",
+            case_run_id: item.case_run_id,
+            artifacts: artifacts.length,
+          }),
+        );
+      }
       if (artifacts.length === 0) {
         const configError = task.asset_snapshot?.runtime_artifacts_error
-          ? `：${String(task.asset_snapshot.runtime_artifacts_error).slice(0, 200)}`
-          : "";
-        return failCase(
-          "asset_source_install_failed",
-          `安装命令引用 ASSET_ARTIFACT_DIR，但任务没有运行时制品（检查 RUNTIME_ARTIFACTS 与对象存储配置）${configError}`,
-          { phase: "install" },
+          ? String(task.asset_snapshot.runtime_artifacts_error).slice(0, 200)
+          : null;
+        console.error(
+          JSON.stringify({
+            status: "asset_artifacts_unconfigured",
+            case_run_id: item.case_run_id,
+            references_artifacts: referencesArtifacts,
+            error: configError,
+          }),
         );
+        if (referencesArtifacts) {
+          return failCase(
+            "asset_source_install_failed",
+            `安装命令引用 ASSET_ARTIFACT_DIR，但任务没有运行时制品（检查 RUNTIME_ARTIFACTS 与对象存储配置）${configError ? `：${configError}` : ""}`,
+            { phase: "install" },
+          );
+        }
+      } else if (referencesArtifacts || matchedArtifacts.length > 0) {
+        artifactDir = mkdtempSync(join(tmpdir(), "eval-artifacts-"));
+        try {
+          artifactFiles = await fetchRuntimeArtifacts(artifacts, { destination: artifactDir });
+        } catch (error) {
+          rmSync(artifactDir, { recursive: true, force: true });
+          artifactDir = null;
+          console.error(
+            JSON.stringify({
+              status: "asset_artifacts_unavailable",
+              case_run_id: item.case_run_id,
+              references_artifacts: referencesArtifacts,
+              retryable: true,
+              error: String(error?.message ?? error).slice(-300),
+            }),
+          );
+          if (referencesArtifacts) {
+            return failCase(
+              error.code || "asset_artifact_unavailable",
+              `运行时制品准备失败：${error.message}`,
+              {
+                phase: "install",
+                retryable: true,
+                diagnostic: "asset-artifact-failure.json",
+              },
+            );
+          }
+          // The command still names an upstream URL, so keep the public
+          // fallback path instead of failing a run that can proceed.
+        }
+        if (artifactFiles.length > 0) {
+          artifactArgs = ["-v", `${artifactDir}:${ASSET_ARTIFACT_DIR}:ro`];
+          artifactRewrite = rewriteInstallCommandForArtifacts(
+            runtimeSetup.install,
+            artifactFiles,
+          );
+          writeDiagnostic(
+            join(workdir, "trace"),
+            "asset-artifacts.json",
+            `${JSON.stringify({
+              type: "asset.artifacts",
+              cache: "oss",
+              files: artifactFiles.map((file) => ({
+                filename: file.filename,
+                size: file.size,
+                source: file.source,
+              })),
+              install_command_rewritten: artifactRewrite.substitutions.length > 0,
+              substitutions: artifactRewrite.substitutions.map((item) => item.filename),
+            })}\n`,
+          );
+          console.error(
+            JSON.stringify({
+              status: "asset_artifacts_ready",
+              case_run_id: item.case_run_id,
+              cache: "oss",
+              files: artifactFiles.map((file) => ({
+                filename: file.filename,
+                size: file.size,
+                source: file.source,
+              })),
+              install_command_rewritten: artifactRewrite.substitutions.length > 0,
+            }),
+          );
+        }
       }
-      artifactDir = mkdtempSync(join(tmpdir(), "eval-artifacts-"));
-      try {
-        artifactFiles = await fetchRuntimeArtifacts(artifacts, { destination: artifactDir });
-      } catch (error) {
-        return failCase(
-          error.code || "asset_artifact_unavailable",
-          `运行时制品准备失败：${error.message}`,
-          {
-            phase: "install",
-            retryable: true,
-            diagnostic: "asset-artifact-failure.json",
-          },
-        );
-      }
-      artifactArgs = ["-v", `${artifactDir}:${ASSET_ARTIFACT_DIR}:ro`];
-      console.error(
-        JSON.stringify({
-          status: "asset_artifacts_ready",
-          case_run_id: item.case_run_id,
-          files: artifactFiles.map((file) => ({
-            filename: file.filename,
-            size: file.size,
-            source: file.source,
-          })),
-        }),
-      );
     }
     try {
       const runArgs = [
@@ -882,7 +977,7 @@ async function realCase(
         let initLog = "";
         try {
           installLog = await runAssetInstall(agentName, {
-            command: runtimeSetup.install,
+            command: artifactRewrite.command,
             cwd: "/asset-source",
             phase: "install",
             errorCode: "asset_source_install_failed",
@@ -954,6 +1049,8 @@ async function realCase(
             resolved_commit: task.asset_snapshot?.resolved_commit ?? null,
             source_archive_size: task.asset_snapshot?.source_archive_size ?? null,
             install_command: runtimeSetup.install,
+            install_command_effective: artifactRewrite.command,
+            install_command_rewritten: artifactRewrite.substitutions.length > 0,
             init_command: runtimeSetup.init,
             install_log_tail: installLog.slice(-8000),
             init_log_tail: initLog.slice(-8000),
@@ -980,9 +1077,14 @@ async function realCase(
         // `.claude` as `eval` and collide with the host-side materialization.
         if (runtimeSetup) {
           try {
-            await runAssetRuntimeSetup(agentName, runtimeSetup, egressArgs, {
-              artifactDir: artifactFiles.length > 0,
-            });
+            await runAssetRuntimeSetup(
+              agentName,
+              { ...runtimeSetup, install: artifactRewrite.command },
+              egressArgs,
+              {
+                artifactDir: artifactFiles.length > 0,
+              },
+            );
           } catch (error) {
             const code = error.code || "asset_runtime_setup_failed";
             const message = `资产运行时前置失败：${error.message}`;
@@ -1045,6 +1147,7 @@ async function realCase(
               install: true,
               init: false,
               artifacts: artifactFiles.length,
+              install_command_rewritten: artifactRewrite.substitutions.length > 0,
             }),
           );
         }

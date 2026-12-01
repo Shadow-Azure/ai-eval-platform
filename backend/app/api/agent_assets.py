@@ -20,6 +20,7 @@ from ..defaults import DEFAULT_TENANT_ID
 from ..models import AgentAssetSnapshot
 from ..services import agent_assets as asset_service
 from ..services import identity
+from ..services.asset_artifacts import runtime_artifact_cache_status
 from ..services.git_client import GitClientError
 from .dependencies import require_admin
 from .errors import error_detail
@@ -95,10 +96,14 @@ def _http_error(error: asset_service.AgentAssetError | GitClientError) -> HTTPEx
 
 def _source_body(session: Session, source, settings: Settings) -> dict[str, Any]:
     mask = asset_service.source_credential_mask(session, source)
+    install_command = str(
+        (source.runtime_prerequisites_json or {}).get("install_command") or ""
+    )
     return asset_service.source_dict(
         source,
         credential_mask=mask,
         uses_platform_token=not source.credential_id and bool(settings.github_token),
+        runtime_artifact_cache=runtime_artifact_cache_status(install_command),
     )
 
 

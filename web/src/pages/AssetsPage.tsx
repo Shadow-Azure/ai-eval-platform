@@ -151,6 +151,35 @@ function RuntimeRequirementNote({
   );
 }
 
+function runtimeArtifactCacheNotice(
+  source: AssetSource,
+): { type: "success" | "warning" | "info"; message: string; description: string } | null {
+  const install = source.runtime_prerequisites.install_command ?? "";
+  if (!install) return null;
+  const cache = source.runtime_artifact_cache;
+  if (cache.filenames.length > 0) {
+    return {
+      type: "success",
+      message: `安装将命中 OSS 制品缓存：${cache.filenames.join("、")}`,
+      description:
+        "冻结快照时会自动下载、校验并镜像这些 tarball；Runner 优先使用本地只读挂载，缺失时回退命令里的原 URL。",
+    };
+  }
+  if (cache.explicit_mount) {
+    return {
+      type: "warning",
+      message: "安装命令引用 $ASSET_ARTIFACT_DIR，但没有可自动缓存的 tarball URL",
+      description:
+        "命令依赖平台预置制品。请在安装命令里提供 tarball URL，或确认平台已预置该制品。",
+    };
+  }
+  return {
+    type: "info",
+    message: "安装命令没有可缓存的 tarball URL",
+    description: "安装会按命令原样执行；从源码构建时这是预期行为。",
+  };
+}
+
 function RuntimePrerequisiteBlock({
   source,
   onTest,
@@ -164,6 +193,7 @@ function RuntimePrerequisiteBlock({
 }) {
   const loadTest = source.load_test;
   const status = loadTest?.status ?? "untested";
+  const cacheNotice = runtimeArtifactCacheNotice(source);
   return (
     <div className={`asset-runtime${detail ? " asset-runtime-detail" : ""}`}>
       <div className="asset-runtime-head">
@@ -175,6 +205,15 @@ function RuntimePrerequisiteBlock({
       ) : null}
       {source.runtime_prerequisites.init_command ? (
         <div className="mono small muted">{source.runtime_prerequisites.init_command}</div>
+      ) : null}
+      {cacheNotice ? (
+        <Alert
+          type={cacheNotice.type}
+          showIcon
+          style={{ marginTop: 8 }}
+          message={cacheNotice.message}
+          description={cacheNotice.description}
+        />
       ) : null}
       {status === "passed" ? (
         <div className="asset-runtime-result small muted">{generatedSummary(loadTest)}</div>
@@ -614,6 +653,12 @@ function AddAssetSourceModal({ open, onClose, onCreated }: AddModalProps) {
                   onChange={(event) => setInstallCommand(event.target.value)}
                   placeholder='npm ci && npm run build && npm install -g .'
                 />
+                {installCommand.trim() && !installCommand.includes("ASSET_ARTIFACT_DIR") ? (
+                  <div className="asset-hint">
+                    需要命中 OSS 制品缓存时，命令应引用 <span className="inline-code">$ASSET_ARTIFACT_DIR</span>；
+                    冻结快照也会自动下载并缓存命令里的 tarball URL，缺失时回退原 URL。
+                  </div>
+                ) : null}
               </div>
               <div className="asset-field">
                 <label>初始化 / 生成命令</label>

@@ -774,6 +774,8 @@ const ARTIFACT_BYTES = Buffer.from("codespec-tarball-bytes");
 const ARTIFACT_DIGEST = createHash("sha256").update(ARTIFACT_BYTES).digest("hex");
 const ARTIFACT_INSTALL =
   'npm install --prefix "$HOME" --no-audit --no-fund "$ASSET_ARTIFACT_DIR/codespec-1.3.1.tgz"';
+const LEGACY_ARTIFACT_INSTALL =
+  'npm install --prefix "$HOME" --no-audit --no-fund https://github.com/Shadow-Azure/ai-eval-platform/releases/download/m8-10-cli-assets-2026-11-12/codespec-1.3.1.tgz';
 
 function startArtifactServer() {
   const server = createServer((request, response) => {
@@ -1013,18 +1015,180 @@ test("runtime artifacts are downloaded, mounted and exported to the install comm
     const install = lines.find((line) => line.includes(ARTIFACT_INSTALL));
     assert.ok(install.includes("-e ASSET_ARTIFACT_DIR=/asset-artifacts"), install);
     assert.ok(install.includes("-e NPM_CONFIG_FETCH_TIMEOUT=60000"), install);
+    assert.ok(install.includes("-e NPM_CONFIG_REGISTRY=https://registry.npmmirror.com"), install);
     assert.ok(
       lines.includes(`install-artifacts:${ARTIFACT_NAME},`),
       `install did not see the artifact\n${lines.join("\n")}`,
     );
     assert.ok(
       stderrEvents(result).some(
-        (event) => event.status === "asset_artifacts_ready" && event.files?.[0]?.filename === ARTIFACT_NAME,
+        (event) =>
+          event.status === "asset_artifacts_ready" &&
+          event.cache === "oss" &&
+          event.files?.[0]?.filename === ARTIFACT_NAME,
       ),
       `missing asset_artifacts_ready\n${result.stderr}`,
     );
     const completed = requestsFor(ctx, "completed");
     assert.equal(completed[0].body.execution_status, "succeeded");
+  } finally {
+    await server.close();
+    rmSync(fakeBin, { recursive: true, force: true });
+    await ctx.close();
+  }
+});
+
+test("a legacy GitHub URL install hits the OSS artifact and keeps the URL fallback", async () => {
+  const fakeBin = installFakeBin();
+  const logPath = join(fakeBin, "docker.log");
+  const server = await startArtifactServer();
+  const ctx = await createScenario({
+    cases,
+    behavior: {
+      tasks: tasksPayload({
+        runtimeSetup: { install_command: LEGACY_ARTIFACT_INSTALL, init_command: INIT_COMMAND },
+        assetSnapshot: { runtime_artifacts: artifactDescriptor(server.url) },
+      }),
+      modelToken: "model-token-test",
+    },
+  });
+  try {
+    const result = await runCase(ctx, fakeBin, logPath, {
+      FAKE_INSTALL_COMMAND: 'npm install --prefix "$HOME"',
+    });
+    assert.equal(result.code, 0, result.stderr);
+
+    const lines = invocations(logPath);
+    const run = lines.find((line) => line.includes("-d --name"));
+    assert.ok(run.includes(":/asset-artifacts:ro"), `missing read-only artifact mount\n${run}`);
+    const install = lines.find((line) => line.includes("$_asset_artifact_0"));
+    assert.ok(install, `the install command was not rewritten\n${lines.join("\n")}`);
+    assert.ok(
+      install.includes(`_asset_artifact_0="/asset-artifacts/${ARTIFACT_NAME}"`),
+      install,
+    );
+    assert.ok(
+      install.includes(
+        `_asset_artifact_0="https://github.com/Shadow-Azure/ai-eval-platform/releases/download/m8-10-cli-assets-2026-11-12/codespec-1.3.1.tgz"`,
+      ),
+      install,
+    );
+    assert.ok(install.includes("-e ASSET_ARTIFACT_DIR=/asset-artifacts"), install);
+    assert.ok(install.includes("-e NPM_CONFIG_REGISTRY=https://registry.npmmirror.com"), install);
+    assert.ok(
+      lines.includes(`install-artifacts:${ARTIFACT_NAME},`),
+      `install did not see the artifact\n${lines.join("\n")}`,
+    );
+    const ready = stderrEvents(result).find((event) => event.status === "asset_artifacts_ready");
+    assert.ok(ready, `missing asset_artifacts_ready\n${result.stderr}`);
+    assert.equal(ready.cache, "oss");
+    assert.equal(ready.install_command_rewritten, true);
+    assert.equal(requestsFor(ctx, "completed")[0].body.execution_status, "succeeded");
+  } finally {
+    await server.close();
+    rmSync(fakeBin, { recursive: true, force: true });
+    await ctx.close();
+  }
+});
+
+test("a legacy URL command keeps the public fallback when the cache is unconfigured", async () => {
+  const fakeBin = installFakeBin();
+  const logPath = join(fakeBin, "docker.log");
+  const ctx = await createScenario({
+    cases,
+    behavior: {
+      tasks: tasksPayload({
+        runtimeSetup: { install_command: LEGACY_ARTIFACT_INSTALL, init_command: INIT_COMMAND },
+      }),
+      modelToken: "model-token-test",
+    },
+  });
+  try {
+    const result = await runCase(ctx, fakeBin, logPath, {
+      FAKE_INSTALL_COMMAND: LEGACY_ARTIFACT_INSTALL,
+    });
+    assert.equal(result.code, 0, result.stderr);
+
+    const lines = invocations(logPath);
+    assert.ok(!lines.some((line) => line.includes("-d --name") && line.includes(":/asset-artifacts")), "no mount expected");
+    assert.ok(
+      lines.some((line) => line.includes(LEGACY_ARTIFACT_INSTALL)),
+      `the original public URL must stay as the fallback\n${lines.join("\n")}`,
+    );
+    const event = stderrEvents(result).find((item) => item.status === "asset_artifacts_unconfigured");
+    assert.ok(event, `missing asset_artifacts_unconfigured\n${result.stderr}`);
+    assert.equal(event.references_artifacts, false);
+    assert.equal(requestsFor(ctx, "completed")[0].body.execution_status, "succeeded");
+  } finally {
+    rmSync(fakeBin, { recursive: true, force: true });
+    await ctx.close();
+  }
+});
+
+test("a cache download failure keeps the public fallback for a legacy URL command", async () => {
+  const fakeBin = installFakeBin();
+  const logPath = join(fakeBin, "docker.log");
+  const ctx = await createScenario({
+    cases,
+    behavior: {
+      tasks: tasksPayload({
+        runtimeSetup: { install_command: LEGACY_ARTIFACT_INSTALL, init_command: INIT_COMMAND },
+        assetSnapshot: {
+          runtime_artifacts: artifactDescriptor("http://127.0.0.1:1/codespec-1.3.1.tgz"),
+        },
+      }),
+      modelToken: "model-token-test",
+    },
+  });
+  try {
+    const result = await runCase(ctx, fakeBin, logPath, {
+      FAKE_INSTALL_COMMAND: LEGACY_ARTIFACT_INSTALL,
+    });
+    assert.equal(result.code, 0, result.stderr);
+
+    const lines = invocations(logPath);
+    assert.ok(!lines.some((line) => line.includes("-d --name") && line.includes(":/asset-artifacts")), "no mount expected");
+    assert.ok(
+      lines.some((line) => line.includes(LEGACY_ARTIFACT_INSTALL)),
+      `the original public URL must stay as the fallback\n${lines.join("\n")}`,
+    );
+    const event = stderrEvents(result).find((item) => item.status === "asset_artifacts_unavailable");
+    assert.ok(event, `missing asset_artifacts_unavailable\n${result.stderr}`);
+    assert.equal(event.references_artifacts, false);
+    assert.equal(event.retryable, true);
+    assert.equal(requestsFor(ctx, "completed")[0].body.execution_status, "succeeded");
+  } finally {
+    rmSync(fakeBin, { recursive: true, force: true });
+    await ctx.close();
+  }
+});
+
+test("a source-build install with unrelated artifacts downloads nothing", async () => {
+  const fakeBin = installFakeBin();
+  const logPath = join(fakeBin, "docker.log");
+  const server = await startArtifactServer();
+  const ctx = await createScenario({
+    cases,
+    behavior: {
+      tasks: tasksPayload({
+        runtimeSetup: { install_command: INSTALL_COMMAND, init_command: INIT_COMMAND },
+        assetSnapshot: { runtime_artifacts: artifactDescriptor(server.url) },
+      }),
+      modelToken: "model-token-test",
+    },
+  });
+  try {
+    const result = await runCase(ctx, fakeBin, logPath);
+    assert.equal(result.code, 0, result.stderr);
+    const lines = invocations(logPath);
+    assert.ok(
+      !lines.some((line) => line.includes("-d --name") && line.includes(":/asset-artifacts")),
+      "an unrelated command must not mount a large artifact set",
+    );
+    const event = stderrEvents(result).find((item) => item.status === "asset_artifacts_unused");
+    assert.ok(event, `missing asset_artifacts_unused\n${result.stderr}`);
+    assert.equal(event.artifacts, 1);
+    assert.equal(requestsFor(ctx, "completed")[0].body.execution_status, "succeeded");
   } finally {
     await server.close();
     rmSync(fakeBin, { recursive: true, force: true });
