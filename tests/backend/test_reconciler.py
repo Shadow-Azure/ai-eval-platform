@@ -20,7 +20,7 @@ import pytest
 from app.config import get_settings
 from app.models import EvalCaseAttempt, EvalCaseRun, EvalEvent, EvalRun, Runner
 from app.seed import ensure_default_scope
-from app.services import evaluations, reconciler, runners
+from app.services import case_attempts, evaluations, reconciler, runners
 from object_stub import StubObjectStore
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
@@ -451,3 +451,203 @@ def test_completion_backfill_requires_the_score_object(
     seeded.expire_all()
     assert seeded.get(EvalCaseAttempt, attempt.id).status == "uploading"
     assert _case_events(seeded, case.id, "case.reconciled_completed") == []
+
+
+def _score_object(store: StubObjectStore, run: EvalRun, report: dict) -> dict:
+    raw = json.dumps(report).encode()
+    key = store.add_bytes(f"evaluations/{run.id}/race-score.json", raw)
+    return {
+        "artifact_kind": "score",
+        "object_key": key,
+        "sha256": "a" * 64,
+        "size": len(raw),
+        "content_type": "application/json",
+    }
+
+
+def test_completion_backfill_derives_failed_from_report(
+    seeded: Session, configure_settings
+) -> None:
+    """#454: a failure carried by the score report settles the case as failed."""
+
+    report = {
+        "case-a": {
+            "resolved": False,
+            "failure": {"code": "agent_crashed", "message": "Agent 异常退出（exit 1）"},
+            "tests_status": {},
+        }
+    }
+    with StubObjectStore() as store:
+        configure_settings(
+            S3_ENDPOINT=store.endpoint,
+            S3_ACCESS_KEY="ak",
+            S3_SECRET_KEY="sk",
+        )
+        now = datetime.now(UTC)
+        run = _create_run(seeded, key="backfill-failed", case_keys=("case-a",))
+        case = _case(seeded, run)
+        score = _score_object(store, run, report)
+        attempt = _uploading_attempt(seeded, run, case, now=now, objects=[score])
+
+        counts = reconciler.reconcile(seeded, settings=get_settings(), now=now)
+
+    assert counts["reconciled"] == 1
+    seeded.expire_all()
+    attempt = seeded.get(EvalCaseAttempt, attempt.id)
+    case = seeded.get(EvalCaseRun, case.id)
+    run = seeded.get(EvalRun, run.id)
+    assert attempt.status == "failed"
+    assert attempt.error_code == "agent_crashed"
+    assert attempt.failure_detail_json["code"] == "agent_crashed"
+    assert case.execution_status == "failed"
+    assert case.result_status == "unresolved"
+    assert case.failure_detail_json["code"] == "agent_crashed"
+    assert run.failed_count == 1
+    assert run.succeeded_count == 0
+    events = _case_events(seeded, case.id, "case.reconciled_completed")
+    assert len(events) == 1
+    assert events[0].payload_json["execution_status"] == "failed"
+    assert events[0].payload_json["failure_code"] == "agent_crashed"
+
+
+def test_backfill_does_not_overwrite_a_concurrent_failed_callback(
+    seeded: Session, configure_settings
+) -> None:
+    """#454 regression: the callback commits between the backfill snapshot and
+    its terminal write; the backfill must lose the compare-and-set instead of
+    rewriting failed to succeeded."""
+
+    report = {
+        "case-a": {
+            "resolved": False,
+            "failure": {"code": "agent_crashed", "message": "Agent 异常退出（exit 1）"},
+            "tests_status": {},
+        }
+    }
+    with StubObjectStore() as store:
+        configure_settings(
+            S3_ENDPOINT=store.endpoint,
+            S3_ACCESS_KEY="ak",
+            S3_SECRET_KEY="sk",
+        )
+        now = datetime.now(UTC)
+        run = _create_run(seeded, key="backfill-race", case_keys=("case-a",))
+        case = _case(seeded, run)
+        score = _score_object(store, run, report)
+        attempt = _uploading_attempt(seeded, run, case, now=now, objects=[score])
+
+        # The reconciler selected this candidate while the attempt was still
+        # uploading; that snapshot is what it would carry across the race.
+        stale_attempt, stale_case, stale_run = next(
+            row
+            for row in reconciler._uploading_attempts(seeded, limit=10)
+            if row[0].id == attempt.id
+        )
+
+        # The completion callback wins the window and commits failed first.
+        with Session(seeded.get_bind()) as callback:
+            callback_case = callback.get(EvalCaseRun, case.id)
+            callback_attempt = callback.get(EvalCaseAttempt, attempt.id)
+            case_attempts.finalize_completion(
+                callback,
+                case_run=callback_case,
+                attempt=callback_attempt,
+                execution_status="failed",
+                result_status="unresolved",
+                score_manifest=score,
+                trace_manifest=None,
+                summary={"duration_ms": 168},
+                failure={"code": "agent_crashed"},
+                now=now + timedelta(milliseconds=168),
+                settings=get_settings(),
+                event_type="case.completed",
+                event_payload={"event_id": "evt-race"},
+                sequence=2,
+            )
+
+        backfilled = reconciler._backfill_completion(
+            seeded,
+            stale_case,
+            stale_attempt,
+            stale_run,
+            settings=get_settings(),
+            now=now + timedelta(milliseconds=300),
+        )
+
+    assert backfilled is False
+    seeded.expire_all()
+    attempt = seeded.get(EvalCaseAttempt, attempt.id)
+    case = seeded.get(EvalCaseRun, case.id)
+    assert attempt.status == "failed"
+    assert case.execution_status == "failed"
+    assert case.result_status == "unresolved"
+    assert len(_case_events(seeded, case.id, "case.completed")) == 1
+    assert _case_events(seeded, case.id, "case.reconciled_completed") == []
+
+
+def test_backfill_wins_and_rejects_a_late_callback(
+    seeded: Session, configure_settings
+) -> None:
+    """#454: once the backfill settles the attempt, a stale completion callback
+    cannot append a second terminal event or change the status."""
+
+    report = {
+        "case-a": {
+            "resolved": False,
+            "failure": {"code": "agent_crashed", "message": "Agent 异常退出（exit 1）"},
+            "tests_status": {},
+        }
+    }
+    with StubObjectStore() as store:
+        configure_settings(
+            S3_ENDPOINT=store.endpoint,
+            S3_ACCESS_KEY="ak",
+            S3_SECRET_KEY="sk",
+        )
+        now = datetime.now(UTC)
+        run = _create_run(seeded, key="backfill-late-callback", case_keys=("case-a",))
+        case = _case(seeded, run)
+        score = _score_object(store, run, report)
+        attempt = _uploading_attempt(seeded, run, case, now=now, objects=[score])
+
+        # A callback session loaded the still-uploading attempt, then the
+        # backfill settles it before that callback writes.
+        with Session(seeded.get_bind()) as late:
+            late_case = late.get(EvalCaseRun, case.id)
+            late_attempt = late.get(EvalCaseAttempt, attempt.id)
+            assert late_attempt.status == "uploading"
+
+            assert reconciler._backfill_completion(
+                seeded,
+                case,
+                attempt,
+                run,
+                settings=get_settings(),
+                now=now,
+            )
+
+            with pytest.raises(case_attempts.StaleAttempt):
+                case_attempts.finalize_completion(
+                    late,
+                    case_run=late_case,
+                    attempt=late_attempt,
+                    execution_status="succeeded",
+                    result_status="resolved",
+                    score_manifest=score,
+                    trace_manifest=None,
+                    summary={"duration_ms": 168},
+                    now=now + timedelta(milliseconds=168),
+                    settings=get_settings(),
+                    event_type="case.completed",
+                    event_payload={"event_id": "evt-late"},
+                    sequence=2,
+                )
+            late.rollback()
+
+    seeded.expire_all()
+    attempt = seeded.get(EvalCaseAttempt, attempt.id)
+    case = seeded.get(EvalCaseRun, case.id)
+    assert attempt.status == "failed"
+    assert case.execution_status == "failed"
+    assert len(_case_events(seeded, case.id, "case.reconciled_completed")) == 1
+    assert _case_events(seeded, case.id, "case.completed") == []
