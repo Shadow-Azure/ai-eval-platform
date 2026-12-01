@@ -269,7 +269,8 @@ def test_resolve_caches_the_install_command_tarball_without_a_global_manifest(
             json={"source_id": source["id"], "paths": ["skills/brainstorming"]},
         )
         assert response.status_code == 201, response.text
-        manifest = response.json()["snapshot"]["manifest"]
+        snapshot = response.json()["snapshot"]
+        manifest = snapshot["manifest"]
         assert manifest["source_mode"] is True
         assert manifest["runtime_artifacts_error"] is None
         assert manifest["runtime_artifacts"] == [
@@ -286,6 +287,27 @@ def test_resolve_caches_the_install_command_tarball_without_a_global_manifest(
         payload = agent_assets.task_asset_payload(manifest, get_settings())
         assert payload["runtime_artifacts"][0]["key"] == f"runtime-artifacts/{digest}/codespec.tgz"
         assert payload["runtime_artifacts"][0]["url"].startswith("http://")
+
+        # Issue #468: the eval run freezes the snapshot's artifact descriptors
+        # so the runner task can presign them without the global
+        # RUNTIME_ARTIFACTS list. This is the input of asset_artifacts_ready.
+        created = client.post(
+            "/api/v1/evaluations",
+            json={"case_keys": ["case-a"], "asset_snapshot_id": snapshot["id"]},
+        )
+        assert created.status_code in (200, 201), created.text
+        run = seeded.get(EvalRun, created.json()["id"])
+        assert run is not None
+        frozen = run.asset_snapshot_json["runtime_artifacts"]
+        assert frozen == manifest["runtime_artifacts"]
+        assert "url" not in frozen[0], "only the immutable key is frozen, never a presigned URL"
+        task_payload = agent_assets.task_asset_payload(
+            run.asset_snapshot_json, get_settings()
+        )
+        assert task_payload["runtime_setup"]["install_command"].endswith("codespec.tgz")
+        assert task_payload["runtime_artifacts"][0]["filename"] == "codespec.tgz"
+        assert task_payload["runtime_artifacts"][0]["url"].startswith("http://")
+        assert task_payload["runtime_artifacts_error"] is None
     finally:
         server.shutdown()
         thread.join()
@@ -325,6 +347,18 @@ def test_resolve_retries_a_failed_artifact_cache_once(
         pending = first.json()["snapshot"]
         assert pending["manifest"]["runtime_artifacts"] == []
         assert "simulated GitHub reset" in pending["manifest"]["runtime_artifacts_error"]
+
+        # Issue #468: a pending snapshot's error is frozen too, so the runner
+        # logs the real cause instead of an empty asset_artifacts_unconfigured.
+        created = client.post(
+            "/api/v1/evaluations",
+            json={"case_keys": ["case-a"], "asset_snapshot_id": pending["id"]},
+        )
+        assert created.status_code in (200, 201), created.text
+        run = seeded.get(EvalRun, created.json()["id"])
+        assert run is not None
+        assert run.asset_snapshot_json["runtime_artifacts"] == []
+        assert "simulated GitHub reset" in run.asset_snapshot_json["runtime_artifacts_error"]
 
         monkeypatch.setattr(asset_artifacts, "download_artifact", real_download)
         second = client.post(
