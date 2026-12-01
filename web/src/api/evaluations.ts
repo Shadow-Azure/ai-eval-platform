@@ -52,6 +52,12 @@ export interface EvaluationSummary {
   resolved_count?: number | null;
   scored_count?: number | null;
   resolve_rate?: number | null;
+  /** #456: execution_status=succeeded denominator, excluding infra failures. */
+  valid_case_count?: number | null;
+  valid_resolved_count?: number | null;
+  resolved_rate_valid?: number | null;
+  execution_failed_count?: number | null;
+  execution_failure_rate?: number | null;
   duration_seconds?: number | null;
   runtime_key?: string | null;
   runtime_version?: string | null;
@@ -155,7 +161,17 @@ export interface EvaluationProgress {
   total: number;
   finished: number;
   percent: number;
+  /** #456: resolved / (resolved + unresolved), identical to the list column. */
   resolve_rate: number | null;
+  scored_case_count?: number | null;
+  /** #456: official SWE-bench basis, resolved / selected_total. */
+  resolved_rate_official?: number | null;
+  /** #456: resolved / execution_status=succeeded; infra failures excluded. */
+  resolved_rate_valid?: number | null;
+  valid_case_count?: number | null;
+  valid_resolved_count?: number | null;
+  execution_failure_rate?: number | null;
+  execution_failed_count?: number | null;
   estimated_remaining_seconds: number | null;
   estimated_finish_at: string | null;
 }
@@ -755,6 +771,11 @@ export function parseEvaluationSummary(payload: unknown): EvaluationSummary {
     resolved_count: readOptionalNumber(payload.resolved_count),
     scored_count: readOptionalNumber(payload.scored_count),
     resolve_rate: readOptionalNumber(payload.resolve_rate),
+    valid_case_count: readOptionalNumber(payload.valid_case_count),
+    valid_resolved_count: readOptionalNumber(payload.valid_resolved_count),
+    resolved_rate_valid: readOptionalNumber(payload.resolved_rate_valid),
+    execution_failed_count: readOptionalNumber(payload.execution_failed_count),
+    execution_failure_rate: readOptionalNumber(payload.execution_failure_rate),
     duration_seconds: readOptionalNumber(payload.duration_seconds),
     runtime_key: readOptionalString(payload.runtime_key),
     runtime_version: readOptionalString(payload.runtime_version),
@@ -870,6 +891,13 @@ function readProgress(value: unknown): EvaluationProgress {
     finished: readCount(value.finished, "progress.finished"),
     percent: readCount(value.percent, "progress.percent"),
     resolve_rate: typeof value.resolve_rate === "number" ? value.resolve_rate : null,
+    scored_case_count: readOptionalNumber(value.scored_case_count),
+    resolved_rate_official: readOptionalNumber(value.resolved_rate_official),
+    resolved_rate_valid: readOptionalNumber(value.resolved_rate_valid),
+    valid_case_count: readOptionalNumber(value.valid_case_count),
+    valid_resolved_count: readOptionalNumber(value.valid_resolved_count),
+    execution_failure_rate: readOptionalNumber(value.execution_failure_rate),
+    execution_failed_count: readOptionalNumber(value.execution_failed_count),
     estimated_remaining_seconds:
       typeof value.estimated_remaining_seconds === "number"
         ? value.estimated_remaining_seconds

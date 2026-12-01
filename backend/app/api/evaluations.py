@@ -544,13 +544,16 @@ def list_evaluations(
     now = datetime.now(UTC)
     items = []
     for run, dataset_name, dataset_version in rows:
-        resolved_count, scored_count = totals.get(run.id, (0, 0))
+        totals_for_run = totals.get(run.id, evaluation_service.EvaluationCaseTotals())
         summary = evaluation_service.evaluation_summary(
             run,
             dataset_name=dataset_name,
             dataset_version=dataset_version,
-            resolved_count=resolved_count,
-            scored_count=scored_count,
+            resolved_count=totals_for_run.resolved,
+            scored_count=totals_for_run.scored,
+            valid_resolved_count=totals_for_run.valid_resolved,
+            valid_case_count=totals_for_run.execution_succeeded,
+            execution_failed_count=totals_for_run.execution_failed,
             now=now,
         )
         summary["template"] = templates.get(run.template_id) if run.template_id else None

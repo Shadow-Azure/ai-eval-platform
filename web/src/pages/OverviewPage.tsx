@@ -189,7 +189,12 @@ export function OverviewPage() {
       render: (_value, row) => (
         <div>
           <strong>{rateLabel(row.resolve_rate)}</strong>
-          <div className="table-secondary">解决率</div>
+          <div className="table-secondary">解决率 · 已评分口径</div>
+          {row.resolved_rate_valid !== null && row.resolved_rate_valid !== undefined ? (
+            <div className="table-secondary">
+              有效执行 {rateLabel(row.resolved_rate_valid)}
+            </div>
+          ) : null}
         </div>
       ),
     },

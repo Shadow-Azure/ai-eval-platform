@@ -73,6 +73,7 @@ import {
 } from "../features/evaluations/eventTimeline";
 import { copyText } from "../utils/clipboard";
 import { EVAL_STATUS_META } from "../utils/evalStatus";
+import { rateLabel } from "../utils/evaluationDisplay";
 import { FAILURE_LABELS, failureLabel, failureView } from "../utils/failure";
 import { formatMoney, formatUsd } from "../utils/money";
 import { formatTokenAmount, formatTokenOrZero, readTokenNumber } from "../utils/tokens";
@@ -274,6 +275,19 @@ const denominatorPolicyLabels: Record<string, string> = {
   terminal_cases: "终态用例",
   executed: "已执行用例",
   cases_with_tokens: "有轨迹的用例",
+  selected_total: "全部选中用例",
+  graded: "已评分用例",
+  execution_succeeded: "执行成功用例",
+};
+
+// #456: dataset versions imported before the metric-config change have a
+// null denominator_policy on their frozen MetricDefinition. Keep the card
+// label honest without a data migration.
+const denominatorPolicyFallbacks: Record<string, string> = {
+  resolved_rate: "selected_total",
+  resolved_rate_valid: "execution_succeeded",
+  resolved_rate_scored: "graded",
+  execution_failure_rate: "selected_total",
 };
 
 const directionLabels: Record<string, string> = {
@@ -291,9 +305,13 @@ const displayKindLabels: Record<string, string> = {
   histogram: "直方图",
 };
 
-function denominatorPolicyLabel(value: string | null | undefined): string {
-  if (!value) return "未声明";
-  return denominatorPolicyLabels[value] ?? value;
+function denominatorPolicyLabel(
+  value: string | null | undefined,
+  metricKey?: string,
+): string {
+  const resolved = value ?? (metricKey ? denominatorPolicyFallbacks[metricKey] : undefined);
+  if (!resolved) return "未声明";
+  return denominatorPolicyLabels[resolved] ?? resolved;
 }
 
 function directionLabel(value: string): string {
@@ -302,17 +320,18 @@ function directionLabel(value: string): string {
 
 const METRIC_CARD_PRIORITY: Record<string, number> = {
   resolved_rate: 0,
-  resolved_rate_scored: 1,
-  resolved_count: 2,
-  execution_failure_rate: 3,
-  total_tokens_with_cache: 4,
-  tokens_with_cache_per_case: 5,
-  total_tokens: 4,
-  tokens_per_case: 5,
-  total_cost_usd: 6,
-  cost_per_case_usd: 7,
-  cost_per_case: 7,
-  duration_percentiles: 8,
+  resolved_rate_valid: 1,
+  resolved_rate_scored: 2,
+  resolved_count: 3,
+  execution_failure_rate: 4,
+  total_tokens_with_cache: 5,
+  tokens_with_cache_per_case: 6,
+  total_tokens: 5,
+  tokens_per_case: 6,
+  total_cost_usd: 7,
+  cost_per_case_usd: 8,
+  cost_per_case: 8,
+  duration_percentiles: 9,
 };
 
 function metricCardPriority(key: string): number {
@@ -1107,6 +1126,9 @@ export function EvalDetailPage() {
           totalCases={totalCases}
           finishedCount={finishedCount}
           progressPercent={progressPercent}
+          validRate={progress?.resolved_rate_valid ?? null}
+          validResolved={progress?.valid_resolved_count ?? 0}
+          validCount={progress?.valid_case_count ?? 0}
           onOpenCases={() => updateParams({ tab: "cases", status: null, page: null })}
           comparison={comparison.data}
           comparisonLoading={comparison.isLoading}
@@ -1596,6 +1618,17 @@ function OverviewPanel(props: OverviewPanelProps) {
   const datasetLabel = config?.dataset
     ? `${config.dataset.dataset_name ?? config.dataset.dataset_slug} · ${config.dataset.version}`
     : detail.dataset_version_id ?? "合成评测";
+  // #456: the progress snapshot carries three explicit bases. Keep them next
+  // to the progress legend so a run with infrastructure failures cannot be
+  // read as "the resolve rate dropped" without seeing the denominators.
+  const scoredCount =
+    detail.progress.scored_case_count ?? counts.resolved + counts.unresolved;
+  const officialRate = detail.progress.resolved_rate_official ?? null;
+  const validRate = detail.progress.resolved_rate_valid ?? null;
+  const validCount = detail.progress.valid_case_count ?? null;
+  const validResolved = detail.progress.valid_resolved_count ?? null;
+  const executionFailureRate = detail.progress.execution_failure_rate ?? null;
+  const executionFailedCount = detail.progress.execution_failed_count ?? null;
 
   return (
     <>
@@ -1610,7 +1643,11 @@ function OverviewPanel(props: OverviewPanelProps) {
         <StatusCard
           label="已解决"
           value={String(counts.resolved)}
-          meta={`完成用例中的解决率 ${resolveRate.toFixed(1)}%`}
+          meta={
+            validRate === null
+              ? `已评分口径 ${rateLabel(resolveRate)}`
+              : `已评分口径 ${rateLabel(resolveRate)} · 有效执行 ${rateLabel(validRate)}`
+          }
           icon="sparkles"
           tone="violet"
         />
@@ -1623,7 +1660,13 @@ function OverviewPanel(props: OverviewPanelProps) {
         <StatusCard
           label="失败 / 超时"
           value={String(counts.failed)}
-          meta={detail.status === "running" ? `可重试 ${retryableCount} 个` : "结果已归类"}
+          meta={
+            executionFailureRate === null
+              ? detail.status === "running"
+                ? `可重试 ${retryableCount} 个`
+                : "结果已归类"
+              : `执行失败率 ${rateLabel(executionFailureRate)}${detail.status === "running" ? ` · 可重试 ${retryableCount} 个` : ""}`
+          }
           icon="alert"
           tone="warning"
         />
@@ -1654,6 +1697,27 @@ function OverviewPanel(props: OverviewPanelProps) {
               </span>
             </div>
             <StackedProgress counts={counts} total={totalCases} />
+            <div className="eval-metric-basis">
+              <span>
+                <b>已评分口径</b> {counts.resolved}/{scoredCount} = {rateLabel(resolveRate)}
+              </span>
+              {officialRate !== null ? (
+                <span>
+                  <b>官方主指标</b> {counts.resolved}/{totalCases} = {rateLabel(officialRate)}
+                </span>
+              ) : null}
+              {validRate !== null ? (
+                <span>
+                  <b>有效执行口径</b> {validResolved ?? 0}/{validCount ?? 0} = {rateLabel(validRate)}
+                </span>
+              ) : null}
+              {executionFailureRate !== null ? (
+                <span>
+                  <b>执行失败率</b> {executionFailedCount ?? 0}/{totalCases} ={" "}
+                  {rateLabel(executionFailureRate)}
+                </span>
+              ) : null}
+            </div>
             {counts.failed > 0 ? (
               <Alert
                 className="eval-progress-banner"
@@ -1902,6 +1966,9 @@ interface ResultsPanelProps {
   totalCases: number;
   finishedCount: number;
   progressPercent: number;
+  validRate: number | null;
+  validResolved: number;
+  validCount: number;
   onOpenCases: () => void;
   comparison: BaselineComparison | undefined;
   comparisonLoading: boolean;
@@ -1920,6 +1987,9 @@ function ResultsPanel(props: ResultsPanelProps) {
     totalCases,
     finishedCount,
     progressPercent,
+    validRate,
+    validResolved,
+    validCount,
     onOpenCases,
     comparison,
     comparisonLoading,
@@ -1954,6 +2024,12 @@ function ResultsPanel(props: ResultsPanelProps) {
     .sort((a, b) => metricCardPriority(a.metric_key) - metricCardPriority(b.metric_key));
   const unknown = metrics.filter((metric) => !isKnownMetricKind(metric.display_kind));
   const deltaByKey = new Map((comparison?.metric_deltas ?? []).map((item) => [item.metric_key, item]));
+  // #456: existing dataset versions registered their metrics before this
+  // basis existed, so the frozen result rows cannot carry it. The live
+  // progress snapshot still can, and the results page must not hide the only
+  // read that excludes infrastructure failures for historical runs.
+  const hasValidMetric = metrics.some((metric) => metric.metric_key === "resolved_rate_valid");
+  const showLiveValid = validRate !== null && !hasValidMetric;
   return (
     <>
       {results && !results.is_final ? (
@@ -1966,34 +2042,49 @@ function ResultsPanel(props: ResultsPanelProps) {
         />
       ) : null}
       <div className="grid grid-4 section-gap">
-        {known.length ? (
-          known.map((metric) => (
-            <div className="card eval-metric-card" key={metric.metric_key}>
-              <div className="eval-metric-head">
-                <span className="eval-metric-name">{metric.display_name}</span>
-                <Tag color={results?.is_final ? "success" : "processing"}>
-                  {results?.is_final ? "最终" : "快照"}
-                </Tag>
-              </div>
-              <div className="eval-metric-value" title={formatMetricValue(metric)}>
-                {formatMetricValue(metric)}
-              </div>
-              <MetricDeltaLine delta={deltaByKey.get(metric.metric_key)} />
-              <div className="eval-metric-meta">
-                {formatMetricCounter(metric, metric.numerator)} / {formatDecimal(metric.denominator)} · 分母：
-                {denominatorPolicyLabel(metric.denominator_policy)}
-              </div>
-              {metric.formula_text ? (
-                <Tooltip title={metric.formula_text}>
-                  <div className="eval-metric-formula">{metric.formula_text}</div>
-                </Tooltip>
-              ) : null}
-              <div className="eval-metric-foot">
-                口径 v{metric.metric_version} · {formatTime(metric.generated_at)}
-              </div>
+        {known.map((metric) => (
+          <div className="card eval-metric-card" key={metric.metric_key}>
+            <div className="eval-metric-head">
+              <span className="eval-metric-name">{metric.display_name}</span>
+              <Tag color={results?.is_final ? "success" : "processing"}>
+                {results?.is_final ? "最终" : "快照"}
+              </Tag>
             </div>
-          ))
-        ) : (
+            <div className="eval-metric-value" title={formatMetricValue(metric)}>
+              {formatMetricValue(metric)}
+            </div>
+            <MetricDeltaLine delta={deltaByKey.get(metric.metric_key)} />
+            <div className="eval-metric-meta">
+              {formatMetricCounter(metric, metric.numerator)} / {formatDecimal(metric.denominator)} · 分母：
+              {denominatorPolicyLabel(metric.denominator_policy, metric.metric_key)}
+            </div>
+            {metric.formula_text ? (
+              <Tooltip title={metric.formula_text}>
+                <div className="eval-metric-formula">{metric.formula_text}</div>
+              </Tooltip>
+            ) : null}
+            <div className="eval-metric-foot">
+              口径 v{metric.metric_version} · {formatTime(metric.generated_at)}
+            </div>
+          </div>
+        ))}
+        {showLiveValid ? (
+          <div className="card eval-metric-card">
+            <div className="eval-metric-head">
+              <span className="eval-metric-name">解决率（有效执行口径）</span>
+              <Tag color="processing">辅助口径</Tag>
+            </div>
+            <div className="eval-metric-value">{rateLabel(validRate)}</div>
+            <div className="eval-metric-meta">
+              {validResolved} / {validCount} · 分母：execution_status=succeeded
+            </div>
+            <div className="eval-metric-formula">
+              resolved_rate_valid = valid_resolved / execution_succeeded；剔除安装失败、超时、崩溃等基础设施失败
+            </div>
+            <div className="eval-metric-foot">官方 resolved_rate 不变，本卡仅作跨 run 比较的辅助口径</div>
+          </div>
+        ) : null}
+        {known.length === 0 && !showLiveValid ? (
           <Card className="eval-metric-card">
             <EmptyState
               icon="sparkles"
@@ -2002,7 +2093,7 @@ function ResultsPanel(props: ResultsPanelProps) {
               compact
             />
           </Card>
-        )}
+        ) : null}
       </div>
       {tokenSummary ? (
         <TokenComposition

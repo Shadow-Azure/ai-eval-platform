@@ -698,7 +698,16 @@ def test_detail_progress_snapshot_is_aggregated_server_side(seeded: Session) -> 
         "total": 4,
         "finished": 3,
         "percent": 75,
-        "resolve_rate": 66.7,
+        # #456: the failed/not_scored case was never scored, so it must not be
+        # added to the scored denominator (the old 66.7% double-counted it).
+        "resolve_rate": 100.0,
+        "scored_case_count": 2,
+        "resolved_rate_official": 50.0,
+        "resolved_rate_valid": 100.0,
+        "valid_case_count": 2,
+        "valid_resolved_count": 2,
+        "execution_failure_rate": 25.0,
+        "execution_failed_count": 1,
         "estimated_remaining_seconds": 200,
         "estimated_finish_at": "2026-11-11T12:03:20.000000+00:00",
     }

@@ -12,6 +12,9 @@
 
 主指标固定为官方口径 ``% Resolved = resolved / total``：分母是本次选中的
 全部用例，error / 空补丁 / 未完成 / 未解决都不从分母剔除（07 §3.2）。
+``resolved_rate_valid = valid_resolved / execution_succeeded`` 是 #456 新增的
+辅助口径，只统计执行成功的用例，用于跨 run 比较时剔除基础设施失败；它不改变
+官方指标的历史含义。
 """
 
 from __future__ import annotations
@@ -69,9 +72,38 @@ METRIC_CONFIGS: dict[str, dict[str, Any]] = {
         "denominator": {"case_set": "graded"},
         "display_kind": "percentage",
         "display_name": "解决率（已评分口径）",
-        "description": "辅助诊断指标，不能取代榜单可比的主指标。",
-        "formula_text": ("resolved_rate_scored = resolved / (resolved + unresolved)；无已评分用例时为 N/A。"),
+        "description": (
+            "辅助诊断指标，不能取代榜单可比的主指标。基础设施失败若被评分报告"
+            "计为 unresolved，仍会进入分母，因此不等于有效执行口径。"
+        ),
+        "formula_text": (
+            "resolved_rate_scored = resolved / (resolved + unresolved)；"
+            "无已评分用例时为 N/A。"
+        ),
         "denominator_policy": "graded",
+    },
+    # #456: execution-succeeded basis. The official resolved_rate keeps the
+    # historical SWE-bench meaning; this metric answers "among cases whose
+    # sandbox actually ran, how many were resolved?" so infrastructure failures
+    # such as asset-install timeouts no longer depress the read used for
+    # cross-run comparison.
+    "resolved_rate_valid": {
+        "version": 1,
+        "aggregator_key": "ratio",
+        "numerator": {"case_result": "valid_resolved"},
+        "denominator": {"case_set": "execution_succeeded"},
+        "display_kind": "percentage",
+        "display_name": "解决率（有效执行口径）",
+        "description": (
+            "辅助口径：只统计 execution_status=succeeded 的用例，剔除安装失败、"
+            "超时、崩溃等基础设施失败；不能取代官方 resolved_rate。"
+        ),
+        "formula_text": (
+            "resolved_rate_valid = valid_resolved / execution_succeeded；"
+            "valid_resolved 为执行成功且 resolved 的用例数，"
+            "execution_succeeded 为 execution_status=succeeded 的用例数。"
+        ),
+        "denominator_policy": "execution_succeeded",
     },
     "execution_failure_rate": {
         "version": 1,
@@ -82,6 +114,7 @@ METRIC_CONFIGS: dict[str, dict[str, Any]] = {
         "display_name": "执行失败率",
         "description": "质量告警：基础设施失败分类是附加信息，不从总数扣除。",
         "formula_text": ("execution_failure_rate = 执行失败/超时/取消用例数 / total_instances"),
+        "denominator_policy": "selected_total",
     },
     # M8-53 (#332): token/cost cards. Values come from the trace tree, not from
     # a MetricResult row: the usage definition is registered so new dataset

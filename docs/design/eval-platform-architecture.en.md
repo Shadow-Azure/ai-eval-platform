@@ -127,7 +127,7 @@ The dispatcher shards evaluations into batches and dispatches them concurrently;
 
 ### 5.7 Scoring and Results
 
-Scoring is not reimplemented: SWE-bench cases go to the official harness scoring images, which produce structured reports that the platform parses and stores. Result metrics are registered per dataset: each dataset declares its own metric definitions and presentation form (resolve rate, pass rate, weighted total, and so on). The case table stores raw metric snapshots, and the result page renders the corresponding metric cards and case detail table per dataset.
+Scoring is not reimplemented: SWE-bench cases go to the official harness scoring images, which produce structured reports that the platform parses and stores. Result metrics are registered per dataset: each dataset declares its own metric definitions and presentation form (resolve rate, pass rate, weighted total, and so on). The case table stores raw metric snapshots, and the result page renders the corresponding metric cards and case detail table per dataset. The platform additionally exposes `resolved_rate_valid` and `execution_failure_rate`; the detail overview and the list column both use `resolved / (resolved + unresolved)`.
 
 ### 5.8 Session Traces
 

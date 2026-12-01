@@ -13,6 +13,7 @@ import hashlib
 import json
 import logging
 import uuid
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from urllib.parse import urlencode
@@ -789,10 +790,26 @@ def evaluation_status_counts(
     return counts
 
 
+@dataclass(frozen=True)
+class EvaluationCaseTotals:
+    """Per-run case aggregates shared by list, status and template views.
+
+    ``resolved``/``scored`` drive the historical resolve rate (resolved /
+    scored). #456 adds the execution-based basis so a run hit by asset-install
+    or agent-crash failures can be read separately from its official result.
+    """
+
+    resolved: int = 0
+    scored: int = 0
+    execution_succeeded: int = 0
+    execution_failed: int = 0
+    valid_resolved: int = 0
+
+
 def evaluation_case_totals(
     session: Session, run_ids: list[str]
-) -> dict[str, tuple[int, int]]:
-    """Map run id → (resolved cases, scored cases) for the visible page."""
+) -> dict[str, EvaluationCaseTotals]:
+    """Map run id → case aggregates for the visible page."""
 
     if not run_ids:
         return {}
@@ -808,11 +825,53 @@ def evaluation_case_totals(
                 ),
                 0,
             ),
+            func.coalesce(
+                func.sum(
+                    sql_case((EvalCaseRun.execution_status == "succeeded", 1), else_=0)
+                ),
+                0,
+            ),
+            func.coalesce(
+                func.sum(
+                    sql_case(
+                        (
+                            EvalCaseRun.execution_status.in_(
+                                ("failed", "timeout", "cancelled")
+                            ),
+                            1,
+                        ),
+                        else_=0,
+                    )
+                ),
+                0,
+            ),
+            func.coalesce(
+                func.sum(
+                    sql_case(
+                        (
+                            (EvalCaseRun.execution_status == "succeeded")
+                            & (EvalCaseRun.result_status == "resolved"),
+                            1,
+                        ),
+                        else_=0,
+                    )
+                ),
+                0,
+            ),
         )
         .where(EvalCaseRun.eval_run_id.in_(run_ids))
         .group_by(EvalCaseRun.eval_run_id)
     ).all()
-    return {row[0]: (int(row[1]), int(row[2])) for row in rows}
+    return {
+        row[0]: EvaluationCaseTotals(
+            resolved=int(row[1] or 0),
+            scored=int(row[2] or 0),
+            execution_succeeded=int(row[3] or 0),
+            execution_failed=int(row[4] or 0),
+            valid_resolved=int(row[5] or 0),
+        )
+        for row in rows
+    }
 
 
 def evaluation_list_stats(
@@ -915,9 +974,13 @@ def evaluation_summary(
     dataset_version: str | None = None,
     resolved_count: int | None = None,
     scored_count: int | None = None,
+    valid_resolved_count: int | None = None,
+    valid_case_count: int | None = None,
+    execution_failed_count: int | None = None,
     now: datetime | None = None,
 ) -> dict:
     spent = spent_cny if spent_cny is not None else run.budget_spent_cny
+    total_cases = int(run.total_cases or 0)
     unfinished = int(run.queued_count or 0) + int(run.running_count or 0)
     return {
         "id": run.id,
@@ -960,6 +1023,23 @@ def evaluation_summary(
         "resolve_rate": (
             round(resolved_count / scored_count * 100, 1)
             if resolved_count is not None and scored_count
+            else None
+        ),
+        # #456: execution-based auxiliary basis. ``valid_case_count`` is the
+        # number of cases whose execution_status is succeeded; infrastructure
+        # failures stay out of this denominator while remaining in the official
+        # selected_total denominator above.
+        "valid_case_count": valid_case_count,
+        "valid_resolved_count": valid_resolved_count,
+        "resolved_rate_valid": (
+            round(valid_resolved_count / valid_case_count * 100, 1)
+            if valid_resolved_count is not None and valid_case_count
+            else None
+        ),
+        "execution_failed_count": execution_failed_count,
+        "execution_failure_rate": (
+            round(execution_failed_count / total_cases * 100, 1)
+            if execution_failed_count is not None and total_cases
             else None
         ),
         "duration_seconds": (
@@ -1042,6 +1122,9 @@ def evaluation_detail(
     trace_counts: dict[str, int] = {}
     failure_counts: dict[str, int] = {}
     retryable_count = 0
+    execution_succeeded = 0
+    execution_failed = 0
+    valid_resolved = 0
     for case in cases:
         if case.result_status == "resolved":
             case_counts["resolved"] += 1
@@ -1053,6 +1136,12 @@ def evaluation_detail(
             case_counts["failed"] += 1
         if case.execution_status == "queued":
             case_counts["queued"] += 1
+        if case.execution_status == "succeeded":
+            execution_succeeded += 1
+            if case.result_status == "resolved":
+                valid_resolved += 1
+        if case.execution_status in ("failed", "timeout", "cancelled"):
+            execution_failed += 1
         trace_counts[case.trace_status] = trace_counts.get(case.trace_status, 0) + 1
         failure = case.failure_detail_json
         if isinstance(failure, dict) and isinstance(failure.get("code"), str):
@@ -1078,13 +1167,25 @@ def evaluation_detail(
         if total and finished >= total
         else (min(99, round(finished / total * 100)) if total else 0)
     )
-    resolve_denominator = (
-        case_counts["resolved"] + case_counts["unresolved"] + case_counts["failed"]
-    )
+    # #456: a failed case usually parses its score report as unresolved, so
+    # adding ``failed`` again double-counted it. The list/card uses
+    # resolved / (resolved + unresolved); keep the detail on that same basis.
+    resolve_denominator = case_counts["resolved"] + case_counts["unresolved"]
     resolve_rate = (
         round(case_counts["resolved"] / resolve_denominator * 100, 1)
         if resolve_denominator
         else None
+    )
+    resolved_rate_official = (
+        round(case_counts["resolved"] / total * 100, 1) if total else None
+    )
+    resolved_rate_valid = (
+        round(valid_resolved / execution_succeeded * 100, 1)
+        if execution_succeeded
+        else None
+    )
+    execution_failure_rate = (
+        round(execution_failed / total * 100, 1) if total else None
     )
     estimated_remaining_seconds = None
     estimated_finish_at = None
@@ -1110,7 +1211,15 @@ def evaluation_detail(
         source_template = template_service.template_brief(session, run.template_id)
 
     return {
-        **evaluation_summary(run, spent_cny=live_spent),
+        **evaluation_summary(
+            run,
+            spent_cny=live_spent,
+            resolved_count=case_counts["resolved"],
+            scored_count=resolve_denominator,
+            valid_resolved_count=valid_resolved,
+            valid_case_count=execution_succeeded,
+            execution_failed_count=execution_failed,
+        ),
         "template": source_template,
         "asset_snapshot": run.asset_snapshot_json or {},
         # M5-04: the frozen preparation snapshot (execution policy, case
@@ -1125,7 +1234,18 @@ def evaluation_detail(
             "total": total,
             "finished": finished,
             "percent": percent,
+            # ``resolve_rate`` is resolved / (resolved + unresolved), matching
+            # the list column and stat cards. The two auxiliary rates keep
+            # their denominators explicit for the UI and for consumers such as
+            # harness-evolution that compare runs across infrastructure noise.
             "resolve_rate": resolve_rate,
+            "scored_case_count": resolve_denominator,
+            "resolved_rate_official": resolved_rate_official,
+            "resolved_rate_valid": resolved_rate_valid,
+            "valid_case_count": execution_succeeded,
+            "valid_resolved_count": valid_resolved,
+            "execution_failure_rate": execution_failure_rate,
+            "execution_failed_count": execution_failed,
             "estimated_remaining_seconds": estimated_remaining_seconds,
             "estimated_finish_at": iso_utc(estimated_finish_at),
         },

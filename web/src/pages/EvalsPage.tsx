@@ -230,7 +230,12 @@ export function EvalsPage() {
       render: (_value, row) => (
         <div>
           <strong>{rateLabel(row.resolve_rate)}</strong>
-          <div className="table-secondary">解决率</div>
+          <div className="table-secondary">解决率 · 已评分口径</div>
+          {row.resolved_rate_valid !== null && row.resolved_rate_valid !== undefined ? (
+            <div className="table-secondary">
+              有效执行 {rateLabel(row.resolved_rate_valid)} · {row.valid_resolved_count ?? 0}/{row.valid_case_count ?? 0}
+            </div>
+          ) : null}
         </div>
       ),
     },
