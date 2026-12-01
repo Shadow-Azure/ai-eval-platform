@@ -30,7 +30,7 @@ import logging
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import UTC, datetime
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -777,6 +777,10 @@ def finalize_completion(
     so it stays distinguishable from a runner-reported ``case.completed``.
     A ``sequence`` must be supplied for callback semantics; the reconciler lets
     it pick the first free slot.
+
+    The attempt row is settled with a compare-and-set (active statuses only);
+    a concurrent writer that already settled it raises :class:`StaleAttempt`
+    before any event or case mutation (#454).
     """
 
     run = session.get(EvalRun, case_run.eval_run_id)
@@ -784,6 +788,23 @@ def finalize_completion(
         raise CaseNotFound(f"评测不存在：{case_run.eval_run_id}")
 
     attempt_status = COMPLETION_TO_ATTEMPT_STATUS[execution_status]
+    # #454: the terminal write is a compare-and-set on the attempt row. The
+    # completion callback and the reconciler's lost-callback backfill can both
+    # hold a stale "still uploading" snapshot; only the writer that finds the
+    # row still active may settle it and append the terminal event. The loser
+    # aborts instead of overwriting a terminal status it never saw.
+    settled = session.execute(
+        update(EvalCaseAttempt)
+        .where(
+            EvalCaseAttempt.id == attempt.id,
+            EvalCaseAttempt.status.in_(ACTIVE_ATTEMPT_STATUSES),
+        )
+        .values(status=attempt_status, ended_at=now, phase_changed_at=now)
+    )
+    if settled.rowcount != 1:
+        raise StaleAttempt(
+            f"attempt {attempt.attempt_no} 已由其他写入方结算，拒绝二次终态写入"
+        )
     lifecycle.mark_status(attempt, attempt_status, now)
     attempt.ended_at = now
     failure_detail = normalize_failure_detail(failure)

@@ -1,0 +1,5 @@
+# 双语配对一致性记录（docs/i18n/README.md）：两侧在最后一次确认一致状态下的
+# git blob hash。两种语言同等权威；编辑任一侧后带上另一侧，然后重录：
+#   pnpm run record:i18n -- .agents/flow/issues/m8-install-failure-attempts.md
+m8-install-failure-attempts.md: 8d854a8272ec3a66dd4f140e699b2aadc7b175cd
+m8-install-failure-attempts.en.md: 12f5e86e054cc438ebdb2543bd9f1b4d39471f64

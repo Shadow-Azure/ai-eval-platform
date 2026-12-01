@@ -28,6 +28,7 @@ from sqlalchemy.orm import Session
 
 from ..config import Settings
 from ..models import EvalCaseAttempt, EvalCaseRun, EvalRun
+from ..scoring.swebench import normalize_failure_detail
 from . import budget, case_attempts, evaluations, lifecycle, reaper
 from .github_dispatch import GitHubDispatchError, cancel_workflow_run, find_workflow_run
 from .object_store import object_store_from_settings
@@ -222,6 +223,41 @@ def _object_of_kind(objects: list, artifact_kind: str) -> dict | None:
     return None
 
 
+def _report_entry(report: object, case_key: str) -> dict | None:
+    """Return the case entry of a SWE-bench report (or a flat single-case form)."""
+
+    if not isinstance(report, dict):
+        return None
+    entry = report.get(case_key)
+    if isinstance(entry, dict):
+        return entry
+    # Older exporters wrote one flat entry when the shard had a single case.
+    if "resolved" in report or "failure" in report or "error" in report:
+        return report
+    return None
+
+
+def _failure_detail_from_entry(entry: dict | None) -> dict | None:
+    """Read the structured terminal failure a score entry may carry.
+
+    The runner's ``failure`` object is authoritative; old report rows only have
+    an ``error``/``failure_reason`` code, so they are mapped to the same shape.
+    """
+
+    if entry is None:
+        return None
+    detail = normalize_failure_detail(entry.get("failure"))
+    if detail is not None:
+        return detail
+    for key in ("error", "failure_reason"):
+        legacy = entry.get(key)
+        if isinstance(legacy, str) and legacy.strip():
+            detail = normalize_failure_detail({"code": legacy.strip()[:64]})
+            if detail is not None:
+                return detail
+    return None
+
+
 def _backfill_completion(
     session: Session,
     case: EvalCaseRun,
@@ -286,33 +322,47 @@ def _backfill_completion(
         report = json.loads(store.get_bytes(score["object_key"]))
     except Exception:  # noqa: BLE001 - completion must not wait on a GET
         report = None
-    entry = report.get(case.case_key) if isinstance(report, dict) else None
-    if isinstance(entry, dict) and isinstance(entry.get("resolved"), bool):
+    entry = _report_entry(report, case.case_key)
+    if entry is not None and isinstance(entry.get("resolved"), bool):
         result_status = "resolved" if entry["resolved"] else "unresolved"
-    elif isinstance(report, dict) and isinstance(report.get("resolved"), bool):
-        result_status = "resolved" if report["resolved"] else "unresolved"
+    failure_detail = _failure_detail_from_entry(entry)
+    # #454: a score object alone does not mean success. A failure carried by the
+    # report is the terminal execution outcome the lost callback would have
+    # reported; otherwise the reconciled completion is a success.
+    execution_status = "failed" if failure_detail is not None else "succeeded"
 
     duration_ms = None
     started = _aware(attempt.started_at)
     if started is not None:
         duration_ms = max(0, int((now - started).total_seconds() * 1000))
 
-    case_attempts.finalize_completion(
-        session,
-        case_run=case,
-        attempt=attempt,
-        execution_status="succeeded",
-        result_status=result_status,
-        score_manifest=score,
-        trace_manifest=trace_manifest,
-        summary={"duration_ms": duration_ms},
-        now=now,
-        settings=settings,
-        event_type=RECONCILED_COMPLETION_EVENT,
-        event_payload={
-            "source": "reconciler",
-            "attempt_id": attempt.id,
-            "score_object_key": score["object_key"],
-        },
-    )
+    try:
+        case_attempts.finalize_completion(
+            session,
+            case_run=case,
+            attempt=attempt,
+            execution_status=execution_status,
+            result_status=result_status,
+            score_manifest=score,
+            trace_manifest=trace_manifest,
+            summary={"duration_ms": duration_ms},
+            failure=failure_detail,
+            now=now,
+            settings=settings,
+            event_type=RECONCILED_COMPLETION_EVENT,
+            event_payload={
+                "source": "reconciler",
+                "attempt_id": attempt.id,
+                "score_object_key": score["object_key"],
+                **(
+                    {"failure_code": failure_detail["code"]}
+                    if failure_detail is not None
+                    else {}
+                ),
+            },
+        )
+    except case_attempts.StaleAttempt:
+        # A completion callback committed its own terminal state between our
+        # candidate snapshot and the compare-and-set. Its record wins.
+        return False
     return True

@@ -1159,6 +1159,59 @@
   line-height: 1.6;
 }
 
+/* Issue #453: keep every asset-install attempt's real code and transient flag
+   auditable in the case drawer instead of hiding them in a truncated tail. */
+.case-failure-attempts {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border: 1px solid var(--border, #e6e8ec);
+  border-radius: 8px;
+  background: var(--surface-muted, #f8f9fb);
+}
+
+.case-failure-attempts-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary, #5b6472);
+}
+
+.case-failure-attempt {
+  display: grid;
+  grid-template-columns: 52px auto auto 1fr;
+  align-items: start;
+  gap: 8px;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.case-failure-attempt-no {
+  color: var(--text-secondary, #5b6472);
+  white-space: nowrap;
+}
+
+.case-failure-attempt-code {
+  color: var(--text-primary, #1f2430);
+  white-space: nowrap;
+}
+
+.case-failure-attempt-summary {
+  color: var(--text-secondary, #5b6472);
+  word-break: break-word;
+}
+
+@media (max-width: 720px) {
+  .case-failure-attempt {
+    grid-template-columns: 52px auto;
+  }
+
+  .case-failure-attempt-code,
+  .case-failure-attempt-summary {
+    grid-column: 1 / -1;
+  }
+}
+
 .eval-failure-distribution {
   display: flex;
   flex-direction: column;

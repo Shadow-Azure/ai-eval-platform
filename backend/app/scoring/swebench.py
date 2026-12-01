@@ -31,6 +31,30 @@ class ParsedTest:
 
 
 @dataclass(frozen=True)
+class ParsedFailureAttempt:
+    """One bounded asset-install attempt inside the failure window.
+
+    Issue #453: the runner only retries transport faults inside one case, so a
+    mixed window (two ETIMEDOUT attempts, then a deterministic E404) used to
+    expose only the final attempt's category. Keeping every attempt's real
+    code/status makes the final permanent/transient decision auditable.
+    """
+
+    attempt: int
+    transient: bool
+    code: str
+    summary: str
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "attempt": self.attempt,
+            "transient": self.transient,
+            "code": self.code,
+            "summary": self.summary,
+        }
+
+
+@dataclass(frozen=True)
 class ParsedFailure:
     """Structured terminal failure carried by the runner's score entry.
 
@@ -46,6 +70,7 @@ class ParsedFailure:
     request_id: str | None = None
     http_status: int | None = None
     retryable: bool | None = None
+    attempts: tuple[ParsedFailureAttempt, ...] = field(default_factory=tuple)
 
     def as_dict(self) -> dict[str, object]:
         detail: dict[str, object] = {"code": self.code}
@@ -58,6 +83,8 @@ class ParsedFailure:
         ):
             if value is not None:
                 detail[key] = value
+        if self.attempts:
+            detail["attempts"] = [attempt.as_dict() for attempt in self.attempts]
         return detail
 
 
@@ -109,6 +136,8 @@ FAILURE_CODE_LIMIT = 64
 FAILURE_MESSAGE_LIMIT = 1000
 FAILURE_PHASE_LIMIT = 64
 FAILURE_REQUEST_ID_LIMIT = 128
+FAILURE_ATTEMPT_LIMIT = 5
+FAILURE_ATTEMPT_SUMMARY_LIMIT = 220
 
 
 def _clean_text(value: object, limit: int) -> str | None:
@@ -118,6 +147,42 @@ def _clean_text(value: object, limit: int) -> str | None:
     if not text:
         return None
     return text[:limit]
+
+
+def _parse_failure_attempts(value: object) -> tuple[ParsedFailureAttempt, ...]:
+    """Validate the runner's per-attempt install evidence (issue #453).
+
+    Unknown or malformed entries are dropped rather than failing the callback;
+    the runner's bounded retry can produce at most five attempts.
+    """
+
+    if not isinstance(value, list):
+        return ()
+    attempts: list[ParsedFailureAttempt] = []
+    for index, item in enumerate(value):
+        if len(attempts) >= FAILURE_ATTEMPT_LIMIT:
+            break
+        if not isinstance(item, dict):
+            continue
+        attempt = item.get("attempt")
+        if isinstance(attempt, bool) or not isinstance(attempt, int) or attempt < 1:
+            attempt = index + 1
+        transient = item.get("transient")
+        if not isinstance(transient, bool):
+            continue
+        code = _clean_text(item.get("code"), FAILURE_CODE_LIMIT)
+        summary = _clean_text(item.get("summary"), FAILURE_ATTEMPT_SUMMARY_LIMIT)
+        if code is None or summary is None:
+            continue
+        attempts.append(
+            ParsedFailureAttempt(
+                attempt=attempt,
+                transient=transient,
+                code=code,
+                summary=summary,
+            )
+        )
+    return tuple(attempts)
 
 
 def _first_text(values: dict, *keys: str, limit: int) -> str | None:
@@ -165,6 +230,7 @@ def _parse_failure(entry: dict) -> ParsedFailure | None:
     retryable = values.get("retryable")
     if not isinstance(retryable, bool):
         retryable = None
+    attempts = _parse_failure_attempts(values.get("attempts"))
     if message == code:
         message = None
     return ParsedFailure(
@@ -174,6 +240,7 @@ def _parse_failure(entry: dict) -> ParsedFailure | None:
         request_id=request_id,
         http_status=http_status,
         retryable=retryable,
+        attempts=attempts,
     )
 
 
