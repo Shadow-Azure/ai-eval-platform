@@ -9,6 +9,7 @@ priority: P2
 status: in-progress
 scope:
   - .agents/flow/issues/m8-swebench-pytest-ansi-parsing.*
+  - .agents/flow/issues/m8-asset-install-retry-oss-cache.*
   - runner/adapters/datasets/swebench.mjs
   - tests/runner/**
   - tests/fixtures/runner/**
