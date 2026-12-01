@@ -13,8 +13,10 @@ import io
 import json
 import subprocess
 import tarfile
+import threading
 import time
 from dataclasses import dataclass
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -199,29 +201,94 @@ def test_create_scan_and_tree_roundtrip(
 
 
 def test_source_response_exposes_runtime_artifact_cache_status(
-    client: TestClient, seeded: Session, configure_settings
+    client: TestClient, seeded: Session
 ) -> None:
-    digest = "a" * 64
-    configure_settings(
-        RUNTIME_ARTIFACTS=json.dumps(
-            [
-                {
-                    "filename": "codespec-1.3.1.tgz",
-                    "sha256": digest,
-                    "url": "https://github.com/example/codespec-1.3.1.tgz",
-                }
-            ]
-        )
+    source = create_source(
+        client,
+        runtime_prerequisites={
+            "install_command": (
+                "npm install -g https://github.com/example/codespec-1.3.1.tgz"
+            ),
+            "init_command": "codespec init --tools claude",
+        },
     )
-    source = create_source(client)
     assert source["runtime_artifact_cache"] == {
         "configured": True,
         "filenames": ["codespec-1.3.1.tgz"],
+        "mode": "snapshot",
+        "explicit_mount": False,
     }
 
-    configure_settings(RUNTIME_ARTIFACTS="")
-    refreshed = client.get(f"/api/v1/agent-asset-sources/{source['id']}").json()
-    assert refreshed["runtime_artifact_cache"] == {"configured": False, "filenames": []}
+    plain = create_source(client, name="plain-assets")
+    assert plain["runtime_artifact_cache"] == {
+        "configured": False,
+        "filenames": [],
+        "mode": "none",
+        "explicit_mount": False,
+    }
+
+
+class _CliTarballHandler(BaseHTTPRequestHandler):
+    payload = b"codespec-cli-tarball"
+
+    def do_GET(self) -> None:  # noqa: N802
+        if self.path == "/codespec.tgz":
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(self.payload)))
+            self.end_headers()
+            self.wfile.write(self.payload)
+            return
+        self.send_response(404)
+        self.end_headers()
+
+    def log_message(self, *_args) -> None:
+        return
+
+
+def test_resolve_caches_the_install_command_tarball_without_a_global_manifest(
+    client: TestClient,
+    seeded: Session,
+    fake_git: FakeRepo,
+    asset_store,
+) -> None:
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _CliTarballHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        url = f"http://127.0.0.1:{server.server_address[1]}/codespec.tgz"
+        digest = hashlib.sha256(_CliTarballHandler.payload).hexdigest()
+        source = create_source(
+            client,
+            runtime_prerequisites={
+                "install_command": f'npm install -g --prefix "$HOME" {url}',
+                "init_command": "codespec init --tools claude",
+            },
+        )
+        response = client.post(
+            "/api/v1/agent-assets/resolve",
+            json={"source_id": source["id"], "paths": ["skills/brainstorming"]},
+        )
+        assert response.status_code == 201, response.text
+        manifest = response.json()["snapshot"]["manifest"]
+        assert manifest["source_mode"] is True
+        assert manifest["runtime_artifacts_error"] is None
+        assert manifest["runtime_artifacts"] == [
+            {
+                "filename": "codespec.tgz",
+                "sha256": digest,
+                "key": f"runtime-artifacts/{digest}/codespec.tgz",
+                "upstream_url": url,
+            }
+        ]
+        key = f"/eval-artifacts/runtime-artifacts/{digest}/codespec.tgz"
+        assert asset_store.bodies[key] == _CliTarballHandler.payload
+
+        payload = agent_assets.task_asset_payload(manifest, get_settings())
+        assert payload["runtime_artifacts"][0]["key"] == f"runtime-artifacts/{digest}/codespec.tgz"
+        assert payload["runtime_artifacts"][0]["url"].startswith("http://")
+    finally:
+        server.shutdown()
+        thread.join()
 
 
 def _install_repo(monkeypatch: pytest.MonkeyPatch, files: dict[str, bytes]) -> FakeRepo:

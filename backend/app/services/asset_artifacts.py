@@ -27,6 +27,7 @@ import urllib.error
 import urllib.request
 from collections.abc import Callable
 from dataclasses import dataclass
+from urllib.parse import unquote, urlparse
 
 from ..config import Settings
 from .object_store import ObjectMissing, ObjectStore, ObjectStoreError, object_store_from_settings
@@ -40,6 +41,8 @@ FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 HTTP_URL_RE = re.compile(r"^https?://", re.IGNORECASE)
 GZIP_SUFFIXES = (".tgz", ".tar.gz", ".gz")
+ARCHIVE_SUFFIXES = (".tgz", ".tar.gz", ".tar", ".zip")
+ARTIFACT_URL_RE = re.compile(r"https?://[^\s\"'`\\]+", re.IGNORECASE)
 
 
 class RuntimeArtifactError(Exception):
@@ -174,22 +177,133 @@ def presign_runtime_artifacts(settings: Settings) -> list[dict]:
     return descriptors
 
 
-def runtime_artifact_cache_status(settings: Settings) -> dict:
-    """Console-facing cache state for the asset-source page.
+def extract_artifact_urls(command: str | None) -> list[tuple[str, str]]:
+    """Return archive ``(filename, url)`` pairs referenced by an install command.
 
-    The runner can only mount a declared artifact. Returning the configured
-    filenames lets the UI tell an operator whether an install command can hit
-    the cache (explicit ``$ASSET_ARTIFACT_DIR`` or a matching tarball URL) or
-    will keep downloading from GitHub/npm.
+    Issue #452 follow-up: artifact caching must follow the asset source, not a
+    platform-wide manifest. Only URLs whose path ends with an archive suffix are
+    candidates, so an install command that only uses the npm registry or a
+    source checkout does not trigger a download.
     """
 
-    try:
-        artifacts = parse_runtime_artifacts(settings.runtime_artifacts)
-    except RuntimeArtifactError as error:
-        return {"configured": False, "filenames": [], "error": str(error)}
+    if not command:
+        return []
+    results: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for match in ARTIFACT_URL_RE.finditer(command):
+        url = match.group(0).rstrip(".,;)]}")
+        filename = unquote(urlparse(url).path.rsplit("/", 1)[-1])
+        if not filename or not filename.lower().endswith(ARCHIVE_SUFFIXES):
+            continue
+        if not FILENAME_RE.fullmatch(filename):
+            continue
+        if url in seen:
+            continue
+        seen.add(url)
+        results.append((filename, url))
+    return results
+
+
+def _artifact_content_type(filename: str) -> str:
+    return "application/gzip" if filename.endswith(GZIP_SUFFIXES) else "application/octet-stream"
+
+
+def cache_runtime_artifacts_from_command(
+    store: ObjectStore,
+    command: str | None,
+    *,
+    prefix: str = RUNTIME_ARTIFACT_PREFIX,
+    downloader: Callable[[str], bytes] | None = None,
+) -> tuple[list[dict], str | None]:
+    """Mirror every archive URL in ``command`` into OSS and return descriptors.
+
+    The snapshot freeze path calls this once. The digest is computed from the
+    downloaded bytes, so a new asset source needs no pre-declared sha256 and no
+    GitHub Secret; the immutable key keeps the same bytes for every eval using
+    that frozen snapshot. A download or upload failure is returned as an error
+    string instead of failing the source freeze, because the runner still has
+    the original URL as its fallback.
+    """
+
+    download = downloader or download_artifact
+    entries: list[dict] = []
+    errors: list[str] = []
+    seen_filenames: set[str] = set()
+    for filename, url in extract_artifact_urls(command):
+        if filename in seen_filenames:
+            errors.append(f"{filename}: 多个 URL 使用同一文件名")
+            continue
+        seen_filenames.add(filename)
+        try:
+            payload = download(url)
+            digest = hashlib.sha256(payload).hexdigest()
+            key = artifact_key(filename, digest, prefix=prefix)
+            size = 0
+            try:
+                size = store.head_object(key)
+            except ObjectMissing:
+                size = 0
+            if size <= 0:
+                store.put_bytes(key, payload, content_type=_artifact_content_type(filename))
+            entries.append(
+                {
+                    "filename": filename,
+                    "sha256": digest,
+                    "key": key,
+                    "upstream_url": url,
+                }
+            )
+        except (RuntimeArtifactError, ObjectStoreError, OSError) as error:
+            errors.append(f"{filename}: {error}")
+    return entries, "; ".join(errors) if errors else None
+
+
+def presign_cached_artifacts(settings: Settings, entries: list[dict]) -> list[dict]:
+    """Presign snapshot-frozen artifacts for one task payload."""
+
+    if not entries:
+        return []
+    internal = object_store_from_settings(settings, internal=True)
+    if internal is None:
+        return []
+    public = object_store_from_settings(settings)
+    ttl = presign_ttl_seconds(settings.runtime_artifact_ttl_seconds)
+    descriptors: list[dict] = []
+    for entry in entries:
+        filename = str(entry.get("filename") or "").strip()
+        digest = str(entry.get("sha256") or "").strip().lower().removeprefix("sha256:")
+        if not FILENAME_RE.fullmatch(filename) or not SHA256_RE.fullmatch(digest):
+            continue
+        key = str(entry.get("key") or "").strip() or artifact_key(
+            filename, digest, prefix=settings.runtime_artifact_prefix
+        )
+        item = {
+            "filename": filename,
+            "sha256": digest,
+            "key": key,
+            "url": internal.presign_get_url(key, expires=ttl),
+        }
+        if public is not None and public.endpoint != internal.endpoint:
+            item["public_url"] = public.presign_get_url(key, expires=ttl)
+        descriptors.append(item)
+    return descriptors
+
+
+def runtime_artifact_cache_status(install_command: str | None = None) -> dict:
+    """Console-facing cache state for the asset-source page.
+
+    A source is cacheable when its install command names an archive URL. The
+    snapshot freeze then mirrors that URL automatically; the UI no longer has
+    to ask for a platform-wide Secret.
+    """
+
+    command = install_command or ""
+    filenames = [filename for filename, _ in extract_artifact_urls(command)]
     return {
-        "configured": bool(artifacts),
-        "filenames": [artifact.filename for artifact in artifacts],
+        "configured": bool(filenames),
+        "filenames": filenames,
+        "mode": "snapshot" if filenames else "none",
+        "explicit_mount": "ASSET_ARTIFACT_DIR" in command,
     }
 
 
@@ -275,7 +389,10 @@ __all__ = [
     "artifact_key",
     "ensure_runtime_artifact",
     "parse_runtime_artifacts",
+    "presign_cached_artifacts",
     "presign_runtime_artifacts",
     "presign_ttl_seconds",
     "runtime_artifact_cache_status",
+    "cache_runtime_artifacts_from_command",
+    "extract_artifact_urls",
 ]

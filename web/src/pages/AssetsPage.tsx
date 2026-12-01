@@ -153,46 +153,30 @@ function RuntimeRequirementNote({
 
 function runtimeArtifactCacheNotice(
   source: AssetSource,
-): { type: "success" | "warning"; message: string; description: string } | null {
+): { type: "success" | "warning" | "info"; message: string; description: string } | null {
   const install = source.runtime_prerequisites.install_command ?? "";
   if (!install) return null;
   const cache = source.runtime_artifact_cache;
-  if (cache.error) {
-    return {
-      type: "warning",
-      message: "OSS 制品缓存配置无效",
-      description: `RUNTIME_ARTIFACTS 无法解析：${cache.error}。安装仍会从 GitHub/npm 回源。`,
-    };
-  }
-  if (!cache.configured) {
-    return {
-      type: "warning",
-      message: "未配置 OSS 制品缓存",
-      description:
-        "RUNTIME_ARTIFACTS 为空，安装仍会从 GitHub release 与默认 npm registry 回源。请让部署方配置制品清单并预热 OSS。",
-    };
-  }
-  if (install.includes("ASSET_ARTIFACT_DIR")) {
+  if (cache.filenames.length > 0) {
     return {
       type: "success",
-      message: "安装将命中 OSS 制品缓存",
-      description: "命令显式引用 $ASSET_ARTIFACT_DIR；Runner 会只读挂载已校验的制品目录。",
+      message: `安装将命中 OSS 制品缓存：${cache.filenames.join("、")}`,
+      description:
+        "冻结快照时会自动下载、校验并镜像这些 tarball；Runner 优先使用本地只读挂载，缺失时回退命令里的原 URL。",
     };
   }
-  const matched = cache.filenames.filter((filename) => filename && install.includes(filename));
-  if (matched.length) {
+  if (cache.explicit_mount) {
     return {
-      type: "success",
-      message: `安装将命中 OSS 制品缓存：${matched.join("、")}`,
+      type: "warning",
+      message: "安装命令引用 $ASSET_ARTIFACT_DIR，但没有可自动缓存的 tarball URL",
       description:
-        "Runner 会把同名 tarball URL 替换为本地只读挂载；缓存不可用时仍回退命令里的原 URL。",
+        "命令依赖平台预置制品。请在安装命令里提供 tarball URL，或确认平台已预置该制品。",
     };
   }
   return {
-    type: "warning",
-    message: "安装命令未命中 OSS 制品缓存",
-    description:
-      "命令既未引用 $ASSET_ARTIFACT_DIR，也不包含已配置的制品文件名；安装仍会从 GitHub/npm 回源。",
+    type: "info",
+    message: "安装命令没有可缓存的 tarball URL",
+    description: "安装会按命令原样执行；从源码构建时这是预期行为。",
   };
 }
 
@@ -672,7 +656,7 @@ function AddAssetSourceModal({ open, onClose, onCreated }: AddModalProps) {
                 {installCommand.trim() && !installCommand.includes("ASSET_ARTIFACT_DIR") ? (
                   <div className="asset-hint">
                     需要命中 OSS 制品缓存时，命令应引用 <span className="inline-code">$ASSET_ARTIFACT_DIR</span>；
-                    Runner 也会把与 RUNTIME_ARTIFACTS 同名的 tarball URL 替换为本地挂载，缺失时回退原 URL。
+                    冻结快照也会自动下载并缓存命令里的 tarball URL，缺失时回退原 URL。
                   </div>
                 ) : null}
               </div>

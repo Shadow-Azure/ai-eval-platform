@@ -48,14 +48,15 @@ export interface RuntimePrerequisites {
 }
 
 /**
- * Issue #452: platform artifact cache state for the asset-source page. The
- * runner mounts a declared artifact for every install task; the filenames let
- * the UI tell whether a legacy install command can be rewritten to the mount.
+ * Issue #452: artifact cache state for the asset-source page. A source with
+ * an archive URL in its install command is cached when its snapshot freezes;
+ * no platform-wide secret or manifest is required.
  */
 export interface RuntimeArtifactCache {
   configured: boolean;
   filenames: string[];
-  error?: string;
+  mode: "snapshot" | "none";
+  explicit_mount: boolean;
 }
 
 export type LoadTestStatus = "untested" | "testing" | "passed" | "failed";
@@ -247,7 +248,8 @@ function parseRuntimeArtifactCache(value: unknown): RuntimeArtifactCache {
     filenames: Array.isArray(record.filenames)
       ? record.filenames.filter((item): item is string => typeof item === "string")
       : [],
-    error: optionalText(record.error) ?? undefined,
+    mode: record.mode === "snapshot" ? "snapshot" : "none",
+    explicit_mount: Boolean(record.explicit_mount),
   };
 }
 
