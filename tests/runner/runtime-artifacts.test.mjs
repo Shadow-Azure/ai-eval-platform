@@ -73,25 +73,28 @@ test("a rewrite inside double quotes stays one shell word", () => {
     { filename: "codespec-1.3.1.tgz", source: "public" },
   ]);
   assert.equal(result.substitutions.length, 1);
-  assert.match(result.command, /npm install -g ""\$_asset_artifact_0""$/);
+  assert.match(result.command, /npm install -g "\$_asset_artifact_0"$/);
 });
 
-test("single-quoted URLs and commands already using the mount are left alone", () => {
+test("a single-quoted URL is replaced as a whole quoted literal", () => {
   const singleQuoted =
     "npm install -g 'https://example.test/codespec-1.3.1.tgz'";
-  const first = rewriteInstallCommandForArtifacts(singleQuoted, [
+  const result = rewriteInstallCommandForArtifacts(singleQuoted, [
     { filename: "codespec-1.3.1.tgz", source: "internal" },
   ]);
-  assert.equal(first.command, singleQuoted);
-  assert.equal(first.substitutions.length, 0);
+  assert.equal(result.substitutions.length, 1);
+  assert.match(result.command, /npm install -g "\$_asset_artifact_0"$/);
+  assert.match(result.command, /_asset_artifact_0="https:\/\/example\.test\/codespec-1\.3\.1\.tgz"/);
+});
 
+test("a command already using the mount is left alone", () => {
   const explicit =
     'tarball="$ASSET_ARTIFACT_DIR/codespec-1.3.1.tgz"\n[ -f "$tarball" ] || tarball="https://example.test/codespec-1.3.1.tgz"\nnpm install -g "$tarball"';
-  const second = rewriteInstallCommandForArtifacts(explicit, [
+  const result = rewriteInstallCommandForArtifacts(explicit, [
     { filename: "codespec-1.3.1.tgz", source: "internal" },
   ]);
-  assert.equal(second.command, explicit);
-  assert.equal(second.substitutions.length, 0);
+  assert.equal(result.command, explicit);
+  assert.equal(result.substitutions.length, 0);
 });
 
 test("an unrelated URL is not rewritten", () => {

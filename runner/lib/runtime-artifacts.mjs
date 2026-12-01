@@ -80,8 +80,9 @@ function singleQuotesBefore(text, index) {
  *
  * The replacement is deliberately quoted (`"$_asset_artifact_0"`) so it works
  * both bare (the common `npm install -g <url>` form) and inside an existing
- * double-quoted argument. A URL inside single quotes is left untouched, and a
- * command that already references `$ASSET_ARTIFACT_DIR` is left untouched.
+ * double-quoted argument; a single-quoted URL is replaced as a whole quoted
+ * literal. A command that already references `$ASSET_ARTIFACT_DIR` is left
+ * untouched.
  */
 export function rewriteInstallCommandForArtifacts(command, files) {
   const text = typeof command === "string" ? command : "";
@@ -99,11 +100,27 @@ export function rewriteInstallCommandForArtifacts(command, files) {
       "g",
     );
     let fallbackUrl = null;
-    const updated = rewritten.replace(pattern, (url, offset) => {
-      if (singleQuotesBefore(rewritten, offset) % 2 === 1) return url;
+    // A URL inside single quotes cannot expand a variable; replace the whole
+    // quoted literal (quotes included) with the double-quoted variable.
+    let updated = rewritten.replace(
+      new RegExp(`'https?://[^'\\s]*${escapeRegExp(filename)}(?:[?#][^'\\s]*)?'`, "g"),
+      (literal) => {
+        const url = literal.slice(1, -1);
+        if (!SAFE_URL_RE.test(url)) return literal;
+        fallbackUrl ??= url;
+        return `"$_asset_artifact_${index}"`;
+      },
+    );
+    updated = updated.replace(pattern, (url, offset) => {
+      if (singleQuotesBefore(updated, offset) % 2 === 1) return url;
       if (!SAFE_URL_RE.test(url)) return url;
       fallbackUrl ??= url;
-      return `"$_asset_artifact_${index}"`;
+      // Inside double quotes the replacement must not add another pair.
+      const before = updated[offset - 1];
+      const after = updated[offset + url.length];
+      return before === '"' && after === '"'
+        ? `$_asset_artifact_${index}`
+        : `"$_asset_artifact_${index}"`;
     });
     if (!fallbackUrl) return;
     rewritten = updated;
