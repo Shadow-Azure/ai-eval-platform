@@ -497,7 +497,11 @@ export function TemplateLaunchModal({
 
   const startLaunch = (target: EvalTemplate) => {
     if (pending || mode !== "confirm") return;
-    if (!launchKeyRef.current || launchKeyRef.current.templateId !== target.id) {
+    if (
+      !launchKeyRef.current ||
+      launchKeyRef.current.templateId !== target.id ||
+      !launchKeyRef.current.key
+    ) {
       launchKeyRef.current = { templateId: target.id, key: newIdempotencyKey() };
     }
     const key = launchKeyRef.current.key;

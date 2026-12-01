@@ -388,6 +388,13 @@ def launch_eval_template(
         token_service.ServiceTokenError,
     ) as error:
         raise _http_error(error) from error
+    if existing_launch is not None:
+        # The same key already had a terminal launch row (for example a
+        # previous async attempt failed). Keep the launch read model in sync
+        # with the run this synchronous retry has just created.
+        launch_service.finish_from_run(
+            session, existing_launch, run, launch_meta
+        )
     body = {
         "run_id": run.id,
         "template_id": template_id,

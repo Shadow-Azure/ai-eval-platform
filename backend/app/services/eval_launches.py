@@ -141,6 +141,36 @@ def get_launch(session: Session, launch_id: str) -> EvalLaunch | None:
     return launch
 
 
+def finish_from_run(
+    session: Session,
+    launch: EvalLaunch,
+    run: EvalRun,
+    meta: dict | None = None,
+    *,
+    settings: Settings | None = None,
+    now: datetime | None = None,
+) -> None:
+    """Reconcile an existing launch row with a run created by the sync path.
+
+    A client that first asked asynchronously and then retried synchronously
+    with the same key should still see a terminal launch on the next async
+    replay; otherwise the old failed/accepted row would hide the run.
+    """
+
+    _finish(
+        session,
+        launch,
+        run,
+        meta
+        or {
+            "asset": template_service.run_asset_identity(session, run),
+            "warnings": [],
+        },
+        settings=settings or get_settings(),
+        now=now,
+    )
+
+
 def accept_launch(
     session: Session,
     template_id: str,
