@@ -2398,7 +2398,12 @@ def source_dict(
         "status": source.status,
         "runtime_prerequisites": source.runtime_prerequisites_json or {},
         "runtime_artifact_cache": runtime_artifact_cache
-        or {"configured": False, "filenames": []},
+        or {
+            "configured": False,
+            "filenames": [],
+            "mode": "none",
+            "explicit_mount": False,
+        },
         "load_test": load_test_view(source.load_test_json or {}),
         "last_scanned_commit": source.last_scanned_commit,
         "last_scan": scan,
