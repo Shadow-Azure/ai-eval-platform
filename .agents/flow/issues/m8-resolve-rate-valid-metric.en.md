@@ -9,6 +9,7 @@ priority: P2
 status: in-progress
 scope:
   - .agents/flow/issues/m8-resolve-rate-valid-metric.*
+  - .agents/flow/issues/m8-swebench-pytest-ansi-parsing.*
   - .agents/flow/issues/m8-asset-install-retry-oss-cache.*
   - backend/app/services/evaluations.py
   - backend/app/services/metrics.py
