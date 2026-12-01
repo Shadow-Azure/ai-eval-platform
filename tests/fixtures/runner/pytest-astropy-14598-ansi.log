@@ -1,0 +1,7 @@
+[32mPASSED[0m astropy/io/fits/tests/test_header.py::TestRecordValuedKeywordCards::test_fitsheader_table_feature
+[32mPASSED[0m astropy/io/fits/tests/test_header.py::TestHeaderFunctions::test_card_access
+[32mPASSED[0m astropy/io/fits/tests/test_header.py::TestHeaderFunctions::test_verify_comment
+[31mFAILED[0m astropy/io/fits/tests/test_header.py::TestHeaderFunctions::test_long_string_value_with_quotes - AssertionError: assert "O'Hara" == "O'Hara"
+[32mPASSED[0m astropy/io/fits/tests/test_header.py::TestHeaderFunctions::test_long_string_value
+[32mPASSED[0m astropy/io/fits/tests/test_header.py::TestHeaderFunctions::test_replace_duplicate_cards
+1 failed, 175 passed in 0.91s
