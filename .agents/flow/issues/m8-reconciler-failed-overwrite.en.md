@@ -5,7 +5,7 @@ English | [中文](m8-reconciler-failed-overwrite.md)
 ```yaml flow
 kind: issue
 milestone: m8
-priority: P0
+priority: P2
 status: in-progress
 scope:
   - .agents/flow/issues/m8-reconciler-failed-overwrite.*
