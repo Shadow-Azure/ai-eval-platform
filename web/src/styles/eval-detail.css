@@ -302,6 +302,23 @@
   border-radius: 2px;
 }
 
+/* #456: show the three resolve-rate bases and their denominators together. */
+.eval-metric-basis {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 18px;
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px dashed var(--line);
+  color: var(--ink-2);
+  font-size: 11px;
+}
+
+.eval-metric-basis b {
+  color: var(--ink);
+  font-weight: 650;
+}
+
 .eval-live {
   display: inline-flex;
   align-items: center;

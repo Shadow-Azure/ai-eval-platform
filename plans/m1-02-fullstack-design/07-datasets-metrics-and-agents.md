@@ -125,6 +125,8 @@ SWE-bench 官方 `make_run_report` 输出 `total/submitted/completed/resolved/un
 
 其中 `total_instances` 是本次选中的全部数据集用例；错误、空补丁、未完成和未解决都不能从分母剔除。运行快照也使用同一分母，只标记 `is_final=false`，不在运行中偷偷换公式。另设 `resolved_rate_scored = resolved / (resolved + unresolved)` 作为辅助诊断指标，但不能取代榜单可比的主指标。
 
+`resolved_rate_scored` 的语义必须写清楚：基础设施失败如果仍然产出了 `resolved=false` 的评分报告，会被解析成 `unresolved` 并进入它的分母，所以它不等于“剔除基础设施失败”的口径。为回答“只看真实执行的用例”，平台另设 `resolved_rate_valid = valid_resolved / execution_succeeded`，其中 `execution_succeeded` 是 `execution_status=succeeded` 的用例数，`valid_resolved` 是执行成功且结果为 resolved 的用例数。官方 `resolved_rate` 保持历史含义，valid 口径只作辅助比较；同时暴露 `execution_failure_rate` 供消费方先做有效性门禁。详情页 `progress.resolve_rate` 必须与列表/指标卡一致，使用 `resolved / (resolved + unresolved)`，不能再把已经计入 unresolved 的 failed 用例重复加入分母。
+
 其他数据集通过 MetricDefinition 配置复用机制：
 
 ```json
@@ -138,13 +140,14 @@ SWE-bench 官方 `make_run_report` 输出 `total/submitted/completed/resolved/un
 }
 ```
 
-分子和分母只能引用注册的用例结果集合，例如 `selected_total/submitted/graded/resolved/execution_failed`，不能填写任意 SQL。新数据集可选择 `selected_total`（全量）、`graded`（已评分）或 `submitted`（已提交）作为分母，并将选择与公式说明冻结到 eval_run。
+分子和分母只能引用注册的用例结果集合，例如 `selected_total/submitted/graded/resolved/execution_failed/execution_succeeded`，不能填写任意 SQL。新数据集可选择 `selected_total`（全量）、`graded`（已评分）、`submitted`（已提交）或 `execution_succeeded`（执行成功）作为分母，并将选择与公式说明冻结到 eval_run。
 
 | metric_key | 口径 | 展示 |
 |---|---|---|
 | `resolved_count` | 最终有效 attempt 中 resolved 的逻辑用例数 | 数值卡 |
 | `resolved_rate` | resolved / selected_total，对齐 SWE-bench 主口径 | 主结果卡 |
-| `resolved_rate_scored` | resolved / graded，无已评分用例时为 N/A | 辅助诊断卡 |
+| `resolved_rate_scored` | resolved / graded；基础设施失败若被记为 unresolved 仍进入分母，无已评分用例时为 N/A | 辅助诊断卡 |
+| `resolved_rate_valid` | valid_resolved / execution_succeeded，剔除安装失败、超时、崩溃等基础设施失败 | 辅助比较卡 |
 | `execution_failure_rate` | 最终执行失败/超时/取消数 / selected_total | 质量告警 |
 | `total_tokens` | 所有 attempt 的 input+output 合计（排除 AGENT 汇总 span） | 总 Token 卡 |
 | `tokens_per_case` | 所有 attempt token 总投入 / 有轨迹的用例数 | 平均 Token 卡 |

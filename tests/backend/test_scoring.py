@@ -198,6 +198,37 @@ def test_recompute_metrics_uses_official_denominator(session: Session) -> None:
     assert all(result.is_final for result in results)
 
 
+def test_valid_rate_excludes_execution_failures(session: Session) -> None:
+    """#456: a failed execution parsed as unresolved stays in the official and
+    scored denominators but leaves the execution-succeeded basis."""
+
+    dataset = _dataset(session)
+    run, cases = _run_with_cases(session, dataset)
+    # The runner still uploads a score report for an infra failure; the parser
+    # turns resolved=false into unresolved instead of not_scored.
+    cases[2].result_status = "unresolved"
+    session.commit()
+    definitions = list(
+        session.scalars(
+            select(MetricDefinition)
+            .where(MetricDefinition.dataset_id == dataset.id)
+            .order_by(MetricDefinition.metric_key)
+        )
+    )
+    results = recompute_metrics(session, run=run, definitions=definitions, is_final=True)
+    by_key = {result.metric_key: result for result in results}
+
+    # Official and scored bases still include the failed case (documented).
+    assert by_key["resolved_rate"].value_json["value"] == pytest.approx(1 / 3)
+    assert by_key["resolved_rate_scored"].value_json["value"] == pytest.approx(1 / 3)
+    assert by_key["resolved_rate_scored"].denominator == Decimal(3)
+    # The valid basis keeps only the two succeeded cases.
+    assert by_key["resolved_rate_valid"].value_json["value"] == pytest.approx(1 / 2)
+    assert by_key["resolved_rate_valid"].numerator == Decimal(1)
+    assert by_key["resolved_rate_valid"].denominator == Decimal(2)
+    assert by_key["execution_failure_rate"].value_json["value"] == pytest.approx(1 / 3)
+
+
 def test_results_and_tests_api(client, session: Session) -> None:
     dataset = _dataset(session)
     run, cases = _run_with_cases(session, dataset)

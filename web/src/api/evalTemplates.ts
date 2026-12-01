@@ -35,6 +35,12 @@ export interface EvalTemplateRecentRun {
   resolved_count: number | null;
   scored_count: number | null;
   resolve_rate: number | null;
+  /** #456: execution-valid basis and infrastructure failure rate. */
+  valid_case_count: number | null;
+  valid_resolved_count: number | null;
+  resolved_rate_valid: number | null;
+  execution_failed_count: number | null;
+  execution_failure_rate: number | null;
   created_at: string | null;
   started_at: string | null;
   finished_at: string | null;
@@ -182,6 +188,11 @@ export interface EvalRunStatus {
   resolved_count: number;
   scored_count: number;
   resolve_rate: number | null;
+  valid_case_count: number;
+  valid_resolved_count: number;
+  resolved_rate_valid: number | null;
+  execution_failed_count: number;
+  execution_failure_rate: number | null;
   started_at: string | null;
   finished_at: string | null;
   duration_seconds: number | null;
@@ -319,6 +330,11 @@ function parseRecentRun(value: unknown): EvalTemplateRecentRun {
     resolved_count: optionalCount(record.resolved_count),
     scored_count: optionalCount(record.scored_count),
     resolve_rate: optionalCount(record.resolve_rate),
+    valid_case_count: optionalCount(record.valid_case_count),
+    valid_resolved_count: optionalCount(record.valid_resolved_count),
+    resolved_rate_valid: optionalCount(record.resolved_rate_valid),
+    execution_failed_count: optionalCount(record.execution_failed_count),
+    execution_failure_rate: optionalCount(record.execution_failure_rate),
     created_at: optionalText(record.created_at),
     started_at: optionalText(record.started_at),
     finished_at: optionalText(record.finished_at),
@@ -503,6 +519,11 @@ export async function fetchEvalRunStatus(
     resolved_count: count(payload.resolved_count),
     scored_count: count(payload.scored_count),
     resolve_rate: optionalCount(payload.resolve_rate),
+    valid_case_count: count(payload.valid_case_count),
+    valid_resolved_count: count(payload.valid_resolved_count),
+    resolved_rate_valid: optionalCount(payload.resolved_rate_valid),
+    execution_failed_count: count(payload.execution_failed_count),
+    execution_failure_rate: optionalCount(payload.execution_failure_rate),
     started_at: optionalText(payload.started_at),
     finished_at: optionalText(payload.finished_at),
     duration_seconds: optionalCount(payload.duration_seconds),

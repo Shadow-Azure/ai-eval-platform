@@ -43,12 +43,15 @@ CANDIDATE_LIMIT = 20
 
 METRIC_ORDER = {
     "resolved_rate": 0,
-    "resolved_count": 1,
-    "resolved_rate_scored": 2,
-    "execution_failure_rate": 3,
-    "tokens_per_case": 4,
-    "cost_per_case": 5,
-    "duration_percentiles": 6,
+    # #456: the execution-valid basis is the auxiliary read for cross-run
+    # comparison; keep it next to the official rate and failure rate.
+    "resolved_rate_valid": 1,
+    "resolved_count": 2,
+    "resolved_rate_scored": 3,
+    "execution_failure_rate": 4,
+    "tokens_per_case": 5,
+    "cost_per_case": 6,
+    "duration_percentiles": 7,
 }
 
 

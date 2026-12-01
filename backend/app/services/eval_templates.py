@@ -893,9 +893,14 @@ def _recent_runs(session: Session, template_id: str, *, limit: int = 5) -> list[
     result = []
     totals = evaluation_service.evaluation_case_totals(session, [run.id for run in runs])
     for run in runs:
-        resolved, scored = totals.get(run.id, (0, 0))
+        case_totals = totals.get(run.id, evaluation_service.EvaluationCaseTotals())
         summary = evaluation_service.evaluation_summary(
-            run, resolved_count=resolved, scored_count=scored
+            run,
+            resolved_count=case_totals.resolved,
+            scored_count=case_totals.scored,
+            valid_resolved_count=case_totals.valid_resolved,
+            valid_case_count=case_totals.execution_succeeded,
+            execution_failed_count=case_totals.execution_failed,
         )
         result.append(
             {
@@ -907,6 +912,11 @@ def _recent_runs(session: Session, template_id: str, *, limit: int = 5) -> list[
                 "resolved_count": summary.get("resolved_count"),
                 "scored_count": summary.get("scored_count"),
                 "resolve_rate": summary.get("resolve_rate"),
+                "valid_case_count": summary.get("valid_case_count"),
+                "valid_resolved_count": summary.get("valid_resolved_count"),
+                "resolved_rate_valid": summary.get("resolved_rate_valid"),
+                "execution_failed_count": summary.get("execution_failed_count"),
+                "execution_failure_rate": summary.get("execution_failure_rate"),
                 "created_at": _iso(run.created_at),
                 "started_at": _iso(run.started_at),
                 "finished_at": _iso(run.finished_at),

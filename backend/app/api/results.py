@@ -269,7 +269,7 @@ def get_eval_status(
     tenant_id = _scope(session)
     run = _run_or_404(session, tenant_id, run_id)
     totals = evaluation_service.evaluation_case_totals(session, [run.id])
-    resolved, scored = totals.get(run.id, (0, 0))
+    case_totals = totals.get(run.id, evaluation_service.EvaluationCaseTotals())
     total = int(run.total_cases or 0)
     unfinished = int(run.queued_count or 0) + int(run.running_count or 0)
     finished = max(0, total - unfinished)
@@ -296,9 +296,30 @@ def get_eval_status(
             "finished": finished,
             "percent": percent,
         },
-        "resolved_count": resolved,
-        "scored_count": scored,
-        "resolve_rate": (round(resolved / scored * 100, 1) if scored else None),
+        "resolved_count": case_totals.resolved,
+        "scored_count": case_totals.scored,
+        "resolve_rate": (
+            round(case_totals.resolved / case_totals.scored * 100, 1)
+            if case_totals.scored
+            else None
+        ),
+        # #456: the status poll is the read model harness-evolution uses to
+        # compare rounds. It now carries the execution-valid basis and the
+        # infrastructure failure rate so a run hit by install failures is not
+        # judged solely by the official resolved_rate.
+        "valid_case_count": case_totals.execution_succeeded,
+        "valid_resolved_count": case_totals.valid_resolved,
+        "resolved_rate_valid": (
+            round(
+                case_totals.valid_resolved / case_totals.execution_succeeded * 100, 1
+            )
+            if case_totals.execution_succeeded
+            else None
+        ),
+        "execution_failed_count": case_totals.execution_failed,
+        "execution_failure_rate": (
+            round(case_totals.execution_failed / total * 100, 1) if total else None
+        ),
         "started_at": iso_utc(run.started_at),
         "finished_at": iso_utc(run.finished_at),
         "duration_seconds": int(duration) if duration is not None else None,

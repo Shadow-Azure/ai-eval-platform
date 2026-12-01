@@ -865,6 +865,64 @@ def test_api_list_exposes_dataset_agent_stats_and_resolve_rate(
     assert partial_only["items"][0]["resolve_rate"] == 50.0
 
 
+def test_detail_and_list_share_resolve_rate_with_failed_cases(
+    seeded: Session, client: TestClient
+) -> None:
+    """#456: failed cases are already unresolved and must not be counted twice."""
+
+    created = client.post(
+        "/api/v1/evaluations",
+        json={"case_keys": CASE_KEYS, "idempotency_key": "resolve-rate-456"},
+    ).json()
+    run_id = created["id"]
+    cases = list(
+        seeded.scalars(
+            select(EvalCaseRun)
+            .where(EvalCaseRun.eval_run_id == run_id)
+            .order_by(EvalCaseRun.ordinal)
+        )
+    )
+    specs = [
+        ("succeeded", "resolved"),
+        ("succeeded", "unresolved"),
+        ("failed", "unresolved"),
+    ]
+    for case, (execution_status, result_status) in zip(cases, specs, strict=True):
+        case.execution_status = execution_status
+        case.result_status = result_status
+        case.latest_attempt_no = 1
+    seeded.commit()
+
+    body = client.get(f"/api/v1/evaluations/{run_id}").json()
+    assert body["case_counts"]["resolved"] == 1
+    assert body["case_counts"]["unresolved"] == 2
+    assert body["case_counts"]["failed"] == 1
+    # 1 / (1 + 2), not 1 / (1 + 2 + 1).
+    assert body["progress"]["resolve_rate"] == 33.3
+    assert body["resolve_rate"] == 33.3
+    assert body["scored_count"] == 3
+    assert body["progress"]["resolved_rate_official"] == 33.3
+    # The failed case is excluded from the execution-valid basis.
+    assert body["progress"]["valid_case_count"] == 2
+    assert body["progress"]["valid_resolved_count"] == 1
+    assert body["progress"]["resolved_rate_valid"] == 50.0
+    assert body["progress"]["execution_failed_count"] == 1
+    assert body["progress"]["execution_failure_rate"] == 33.3
+
+    listing = client.get("/api/v1/evaluations").json()
+    item = next(row for row in listing["items"] if row["id"] == run_id)
+    assert item["resolve_rate"] == body["progress"]["resolve_rate"]
+    assert item["resolved_rate_valid"] == body["progress"]["resolved_rate_valid"]
+    assert item["valid_case_count"] == 2
+
+    # The template/he poll model exposes the same auxiliary basis.
+    status = client.get(f"/api/v1/eval-runs/{run_id}/status").json()
+    assert status["resolve_rate"] == 33.3
+    assert status["resolved_rate_valid"] == 50.0
+    assert status["valid_case_count"] == 2
+    assert status["execution_failure_rate"] == 33.3
+
+
 def test_api_detail_includes_cases_and_shards(seeded: Session, client: TestClient) -> None:
     created = client.post(
         "/api/v1/evaluations", json={"case_keys": CASE_KEYS, "shard_size": 2, "idempotency_key": "d1"}

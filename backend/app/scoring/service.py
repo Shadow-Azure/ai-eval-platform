@@ -118,6 +118,8 @@ class EvaluationStats:
     resolved: int
     unresolved: int
     execution_failed: int
+    execution_succeeded: int
+    valid_resolved: int
     executed: int
     tokens: int
     cost_cny: Money
@@ -136,6 +138,18 @@ def collect_stats(session: Session, run: EvalRun) -> EvaluationStats:
     unresolved = sum(1 for case in cases if case.result_status == "unresolved")
     execution_failed = sum(
         1 for case in cases if case.execution_status in ("failed", "timeout", "cancelled")
+    )
+    # #456: the valid-execution basis counts only cases whose sandbox actually
+    # succeeded. A failed execution can still carry a resolved=false score
+    # report, and that is exactly the infrastructure failure this basis must
+    # exclude from the denominator.
+    execution_succeeded = sum(
+        1 for case in cases if case.execution_status == "succeeded"
+    )
+    valid_resolved = sum(
+        1
+        for case in cases
+        if case.execution_status == "succeeded" and case.result_status == "resolved"
     )
     executed = sum(
         1
@@ -159,6 +173,8 @@ def collect_stats(session: Session, run: EvalRun) -> EvaluationStats:
         resolved=resolved,
         unresolved=unresolved,
         execution_failed=execution_failed,
+        execution_succeeded=execution_succeeded,
+        valid_resolved=valid_resolved,
         executed=executed,
         tokens=tokens,
         cost_cny=cost,
@@ -201,9 +217,17 @@ def metric_value(
         value = stats.resolved / total if total else None
         return value, Decimal(stats.resolved), Decimal(total)
     if metric_key == "resolved_rate_scored":
+        # #456: this auxiliary basis is resolved / (resolved + unresolved).
+        # A failed execution whose score report says resolved=false is parsed
+        # as unresolved and therefore stays in this denominator; it does not
+        # exclude infrastructure failures. Use resolved_rate_valid for that.
         graded = stats.graded
         value = stats.resolved / graded if graded else None
         return value, Decimal(stats.resolved), Decimal(graded)
+    if metric_key == "resolved_rate_valid":
+        denominator = stats.execution_succeeded
+        value = stats.valid_resolved / denominator if denominator else None
+        return value, Decimal(stats.valid_resolved), Decimal(denominator)
     if metric_key == "execution_failure_rate":
         value = stats.execution_failed / total if total else None
         return value, Decimal(stats.execution_failed), Decimal(total)

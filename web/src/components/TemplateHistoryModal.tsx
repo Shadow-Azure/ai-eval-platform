@@ -68,6 +68,11 @@ function HistoryTable({
               {row.resolved_count ?? 0} / {row.scored_count ?? 0}
             </strong>
             <span className="table-secondary"> · {rateLabel(row.resolve_rate)}</span>
+            {row.resolved_rate_valid !== null && row.resolved_rate_valid !== undefined ? (
+              <div className="table-secondary">
+                有效执行 {rateLabel(row.resolved_rate_valid)}
+              </div>
+            ) : null}
           </div>
         ),
       },

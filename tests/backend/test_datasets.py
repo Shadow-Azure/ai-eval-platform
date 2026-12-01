@@ -318,6 +318,7 @@ def test_swebench_official_metrics_registered_on_import(seeded: Session) -> None
         "resolved_count",
         "resolved_rate",
         "resolved_rate_scored",
+        "resolved_rate_valid",
         "execution_failure_rate",
         "total_tokens",
         "tokens_per_case",
@@ -334,6 +335,9 @@ def test_swebench_official_metrics_registered_on_import(seeded: Session) -> None
     assert "resolved" in resolved_rate.formula_text and "total" in resolved_rate.formula_text
     scored = next(m for m in metrics if m.metric_key == "resolved_rate_scored")
     assert scored.config_json["denominator"] == {"case_set": "graded"}
+    valid = next(m for m in metrics if m.metric_key == "resolved_rate_valid")
+    assert valid.config_json["denominator"] == {"case_set": "execution_succeeded"}
+    assert valid.denominator_policy == "execution_succeeded"
 
 
 def test_metric_registration_whitelist_enforced(seeded: Session) -> None:
