@@ -2090,6 +2090,36 @@ def resolve_assets(
                 AgentAssetSnapshot.selection_digest == digest_ok,
             )
         )
+        pending: AgentAssetSnapshot | None = None
+        pending_digest: str | None = None
+        if existing is None and runtime_artifact_urls:
+            # Snapshots frozen before the ok/pending split have neither marker.
+            # A complete one is reusable; a partial/error one is the pending
+            # input for the retry below, so rollover does not re-download the
+            # already cached files.
+            legacy_digest = _selection_digest(
+                commit,
+                runtime_key,
+                selected,
+                generated_files,
+                source_mode=source_mode,
+                runtime_artifact_urls=runtime_artifact_urls,
+            )
+            legacy = session.scalar(
+                select(AgentAssetSnapshot).where(
+                    AgentAssetSnapshot.tenant_id == str(DEFAULT_TENANT_ID),
+                    AgentAssetSnapshot.source_id == source.id,
+                    AgentAssetSnapshot.selection_digest == legacy_digest,
+                )
+            )
+            if legacy is not None:
+                legacy_manifest = legacy.manifest_json or {}
+                legacy_artifacts = legacy_manifest.get("runtime_artifacts")
+                if legacy_manifest.get("runtime_artifacts_error"):
+                    pending = legacy
+                    pending_digest = legacy_digest
+                elif legacy_artifacts:
+                    existing = legacy
         if existing is not None:
             # A repeated resolve is still a successful scan: keep the source
             # view consistent even when no new bundle is written.
@@ -2099,9 +2129,7 @@ def resolve_assets(
             session.commit()
             return existing, snapshot_assets(session, existing.id), False
 
-        pending: AgentAssetSnapshot | None = None
-        pending_digest: str | None = None
-        if runtime_artifact_urls:
+        if pending is None and runtime_artifact_urls:
             pending_digest = _selection_digest(
                 commit,
                 runtime_key,
