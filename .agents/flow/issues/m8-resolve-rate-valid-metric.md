@@ -26,8 +26,7 @@ scope:
   - web/src/pages/EvalTemplateDetailPage.tsx
   - web/src/components/TemplateHistoryModal.tsx
   - web/src/styles/eval-detail.css
-  - tests/backend/test_evaluations.py
-  - tests/backend/test_scoring.py
+  - tests/backend/**
   - docs/**
   - plans/**
 adr: []

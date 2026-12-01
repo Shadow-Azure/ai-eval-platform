@@ -1,5 +1,5 @@
 # 双语配对一致性记录（docs/i18n/README.md）：两侧在最后一次确认一致状态下的
 # git blob hash。两种语言同等权威；编辑任一侧后带上另一侧，然后重录：
 #   pnpm run record:i18n -- .agents/flow/issues/m8-resolve-rate-valid-metric.md
-m8-resolve-rate-valid-metric.md: b93dad074614fe0ef5e1860298032ca3449cae98
-m8-resolve-rate-valid-metric.en.md: e61574e6b81691da6c40afc43284bfba5c10bfa0
+m8-resolve-rate-valid-metric.md: bd07462b977d1a7406c40e34402a63004ee34a64
+m8-resolve-rate-valid-metric.en.md: bf38c7cef0f91ade6bd6e4198a15a91150ba6d2c
