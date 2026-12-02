@@ -2501,6 +2501,10 @@ def asset_snapshot_json(snapshot: AgentAssetSnapshot, assets: list[AgentAsset]) 
     """The frozen part stored on eval_run (no presigned URL)."""
 
     return {
+        # Issue #472: the prepare path re-checks the snapshot by this id at
+        # create time, so the frozen descriptor carries it for both the direct
+        # create and the template prepare paths.
+        "id": snapshot.id,
         "snapshot_id": snapshot.id,
         "source_id": snapshot.source_id,
         "requested_ref": snapshot.requested_ref,

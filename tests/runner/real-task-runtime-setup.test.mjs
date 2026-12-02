@@ -557,6 +557,9 @@ test("the egress proxy env reaches the asset install and the agent exec", async 
         "127.0.0.1",
         "::1",
         "registry.npmmirror.com",
+        // Issue #472: npmmirror redirects tarballs to its CDN, which npm
+        // requests separately after the 302.
+        "cdn.npmmirror.com",
         "registry.npmjs.org",
         "model-gateway.vpc",
         "bucket.oss-cn-hangzhou.aliyuncs.com",
@@ -568,6 +571,35 @@ test("the egress proxy env reaches the asset install and the agent exec", async 
     // The existing exec identity/order is preserved; proxy flags come after it.
     assert.ok(install.includes(`exec ${SETUP_IDENTITY} `), install);
     assert.ok(agent.startsWith("exec -u eval -e HOME=/home/eval -e WORKSPACE=/testbed "), agent);
+  } finally {
+    rmSync(fakeBin, { recursive: true, force: true });
+    await ctx.close();
+  }
+});
+
+test("a configured npm registry contributes its host to NO_PROXY", async () => {
+  // Issue #472: the mirror is configurable, so NO_PROXY must follow it instead
+  // of relying on the static defaults alone.
+  const fakeBin = installFakeBin();
+  const logPath = join(fakeBin, "docker.log");
+  const ctx = await createScenario({
+    cases,
+    behavior: {
+      tasks: tasksPayload({ egressProxy: EGRESS_PROXY }),
+      modelToken: "model-token-test",
+    },
+  });
+  try {
+    const result = await runCase(ctx, fakeBin, logPath, {
+      REAL_TASK_ASSET_NPM_REGISTRY: "https://npm.mirror.example/",
+    });
+    assert.equal(result.code, 0, result.stderr);
+
+    const lines = invocations(logPath);
+    const agent = lines[indexOf(lines, "claude-code-smoke.mjs")];
+    const noProxy = new Set((proxyEnvFrom(agent).NO_PROXY ?? "").split(","));
+    assert.ok(noProxy.has("npm.mirror.example"), agent);
+    assert.ok(noProxy.has("cdn.npmmirror.com"), agent);
   } finally {
     rmSync(fakeBin, { recursive: true, force: true });
     await ctx.close();

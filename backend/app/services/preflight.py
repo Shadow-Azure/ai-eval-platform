@@ -31,7 +31,7 @@ from ..models import (
 from ..runtimes.base import AssetSnapshot
 from ..runtimes.claude_code import get_runtime_adapter
 from . import capacity
-from .agent_assets import runtime_setup_view
+from .agent_assets import asset_snapshot_json, snapshot_assets
 from .runner_labels import (
     RunnerLabelsMissing,
     pool_runner_labels,
@@ -511,46 +511,14 @@ def check_preparation(
                     )
                 )
             else:
-                asset_snapshot = {
-                    "id": snapshot.id,
-                    # The runner contract addresses the bundle by snapshot_id and
-                    # presigns it from bundle_key; both must survive preparation.
-                    "snapshot_id": snapshot.id,
-                    "source_id": snapshot.source_id,
-                    "requested_ref": snapshot.requested_ref,
-                    "resolved_commit": snapshot.resolved_commit,
-                    "tree_digest": snapshot.tree_digest,
-                    "bundle_key": snapshot.bundle_key,
-                    "bundle_digest": snapshot.bundle_digest,
-                    "bundle_size": snapshot.bundle_size,
-                    "file_count": snapshot.file_count,
-                    "asset_count": snapshot.asset_count,
-                    "runtime_key": snapshot.runtime_key,
-                    "runtime_prerequisites": manifest.get("runtime_prerequisites")
-                    or {},
-                    "load_test": manifest.get("load_test") or {},
-                    # M8-10: the runner executes these frozen commands, so a
-                    # later source edit cannot change what this snapshot needs.
-                    "runtime_setup": runtime_setup_view(manifest),
-                    # M8-22: CLI-generated snapshots carry a pinned source
-                    # archive; the runner rebuilds `.claude` from it instead of
-                    # injecting the frozen load-test files.
-                    "source_mode": bool(manifest.get("source_mode")),
-                    "repo_url": manifest.get("repo_url"),
-                    "source_archive_key": manifest.get("source_archive_key"),
-                    "source_archive_digest": manifest.get("source_archive_digest"),
-                    "source_archive_size": manifest.get("source_archive_size"),
-                    "assets": [
-                        {
-                            "asset_type": asset.get("asset_type"),
-                            "name": asset.get("name"),
-                            "path": asset.get("path"),
-                            "content_digest": asset.get("content_digest"),
-                            "metadata": asset.get("metadata", {}),
-                        }
-                        for asset in manifest.get("assets", [])
-                    ],
-                }
+                # Issue #472: the template prepare path and the direct create
+                # path must freeze the same descriptor. Reusing
+                # asset_snapshot_json() keeps runtime_artifacts and
+                # runtime_artifacts_error from being dropped by a second
+                # hand-maintained whitelist.
+                asset_snapshot = asset_snapshot_json(
+                    snapshot, snapshot_assets(session, snapshot.id)
+                )
     elif not assets_resolved:
         blockers.append(
             PreflightIssue("asset_unresolved", "Agent 资产快照尚未解析", "assets")
