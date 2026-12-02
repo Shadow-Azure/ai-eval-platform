@@ -52,6 +52,7 @@ from ..secrets import SecretBoxError, get_secret_box
 from . import capacity
 from . import dataset_image_artifacts as image_artifacts
 from . import evaluations as evaluation_service
+from .model_limits import budget_identity, resolve_model_budget
 from .preflight import PreflightIssue, check_preparation
 
 CASE_SELECTION_MODES = ("all", "count", "cases")
@@ -481,10 +482,14 @@ def _live_identity(
         },
         "model": {
             "config_id": config.id if config is not None else model_info.get("config_id"),
+            "provider": config.provider if config is not None else None,
             "model_name": config.model_name if config is not None else None,
             "base_url": config.base_url if config is not None else None,
             "credential_id": config.credential_id if config is not None else None,
             "revoked_at": _iso(credential.revoked_at) if credential is not None else None,
+            # M8 (#475): editing the budget invalidates an active preparation
+            # the same way editing the endpoint or credential does.
+            "limits": budget_identity(config),
         },
         "resource_pool": {
             "id": pool.id if pool is not None else pool_info.get("id"),
@@ -1085,6 +1090,11 @@ def consume_preparation(
     resolved = snapshot.get("resolved") or {}
     asset_snapshot = snapshot.get("asset_snapshot") or None
     self_evolution = _self_evolution_view(snapshot.get("self_evolution"))
+    model_config = (
+        session.get(ModelConfig, snapshot["model"]["config_id"])
+        if (snapshot.get("model") or {}).get("config_id")
+        else None
+    )
     run, created = evaluation_service.create_synthetic_evaluation(
         session,
         name=name or f"评测 · {dataset.get('name') or '数据集'} · {dataset.get('version') or ''}".strip(),
@@ -1099,6 +1109,7 @@ def consume_preparation(
         created_by=created_by,
         model_config_id=(snapshot.get("model") or {}).get("config_id"),
         model_name=(snapshot.get("model") or {}).get("model_name"),
+        model_limits_json=resolve_model_budget(model_config),
         model_budget_cny=execution.get("model_budget_cny"),
         runtime_key=(snapshot.get("runtime") or {}).get("key"),
         runtime_version=(snapshot.get("runtime") or {}).get("version"),

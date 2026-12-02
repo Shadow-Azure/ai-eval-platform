@@ -46,6 +46,8 @@ index -> budgets -> wrap -> pairing -> terminology
 
 管理员在 `/models` 维护模型配置与加密凭据：列表展示服务商、端点、模型名、API 协议、价格、掩码与最近使用；新增和编辑可绑定已有凭据或写入新 Key；替换 Key、撤销凭据与连通性测试也在同一页完成。写操作仅管理员可执行，普通成员只读；配置变更立即反映到发起评测的模型选择，失效凭据在预检中形成阻塞项。
 
+模型凭据可额外配置输出与思考预算：输出上限口径（`provider_default` / `combined` / `separate`）、最大输出 Token 与思考预算 Token，范围 1024–262144；合并计数要求思考预算小于最大输出。留空保持存量行为，`aliyun-bailian` 未填写时默认 131072 / 32768。评测准备把预算纳入一致性快照，创建运行时冻结到 `eval_run.model_limits_json`；任务接口在 `model` 中下发，Runner 写入 `CLAUDE_CODE_MAX_OUTPUT_TOKENS` / `MAX_THINKING_TOKENS`。输出上限错误由 Runner 归类为 `model_output_limit`，控制台不再显示为 Agent 崩溃。
+
 ## Runner 契约
 
 M2 把执行与数据集、Agent 解耦：平台经 repository_dispatch 传 8 个必需字段（含 `runs_on` 与 `job_timeout_minutes`），Runner 启动后按 manifest 响应头校验摘要与过期时间，再以心跳、上传清单与完成/失败回调回传。`runner-contract/` 保存 Schema，`runner/` 保存 workflow、合成任务与契约测试。派发前平台本地校验 `client_payload` 最多 10 个顶层键、小于 60KB、`event_type` 不超过 100 字符；违反时终止分片，422 参数错误不重试，spam/429/5xx 仍重试。

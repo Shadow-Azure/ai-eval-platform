@@ -876,6 +876,58 @@ def test_revoked_credential_returns_configuration_changed(
     assert response.json()["detail"]["error"]["code"] == "configuration_changed"
 
 
+def test_model_budget_drift_returns_configuration_changed(
+    client: TestClient, session: Session
+) -> None:
+    """Issue #475: the budget is part of the frozen launch identity."""
+
+    ids = seed_launch(session)
+    prepared = client.post("/api/v1/evaluations/prepare", json=prepare_body(ids)).json()
+    ids["config"].limits_json = {
+        "output_token_accounting": "combined",
+        "max_output_tokens": 131072,
+        "max_thinking_tokens": 32768,
+    }
+    session.commit()
+    response = client.post(
+        "/api/v1/evaluations",
+        json={"preparation_id": prepared["preparation_id"]},
+        headers={"Idempotency-Key": "idem-budget-drift"},
+    )
+    assert response.status_code == 409
+    error = response.json()["detail"]["error"]
+    assert error["code"] == "configuration_changed"
+    assert any("limits" in item for item in error["details"]["changed"])
+
+
+def test_preparation_freezes_the_effective_model_budget(
+    client: TestClient, session: Session
+) -> None:
+    """Issue #475: a started run keeps the budget it was launched with."""
+
+    ids = seed_launch(session)
+    ids["config"].limits_json = {
+        "output_token_accounting": "combined",
+        "max_output_tokens": 131072,
+        "max_thinking_tokens": 32768,
+    }
+    session.commit()
+    prepared = client.post("/api/v1/evaluations/prepare", json=prepare_body(ids)).json()
+    created = client.post(
+        "/api/v1/evaluations",
+        json={"preparation_id": prepared["preparation_id"], "name": "预算评测"},
+        headers={"Idempotency-Key": "idem-model-budget"},
+    )
+    assert created.status_code == 201, created.text
+    stored = session.get(EvalRun, created.json()["id"])
+    assert stored is not None
+    assert stored.model_limits_json == {
+        "output_token_accounting": "combined",
+        "max_output_tokens": 131072,
+        "max_thinking_tokens": 32768,
+    }
+
+
 def test_case_selection_unknown_key_blocks_prepare(
     client: TestClient, session: Session
 ) -> None:

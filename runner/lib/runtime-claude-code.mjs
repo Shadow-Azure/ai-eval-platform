@@ -111,10 +111,41 @@ export function materializeAssets(files, workspace) {
   return written.sort();
 }
 
-function childEnv({ runtimeHome, gatewayBaseUrl, gatewayToken, model, baseEnv = process.env }) {
+function positiveTokenBudget(value) {
+  const number = Number(value);
+  return Number.isInteger(number) && number > 0 ? number : null;
+}
+
+function childEnv({
+  runtimeHome,
+  gatewayBaseUrl,
+  gatewayToken,
+  model,
+  maxOutputTokens = null,
+  maxThinkingTokens = null,
+  baseEnv = process.env,
+}) {
   const env = { ...baseEnv };
-  for (const key of ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "OPENAI_API_KEY"]) {
+  // Issue #475: the model credential owns the output/thinking budget. Remove
+  // any inherited value so an operator shell cannot silently override the
+  // frozen run configuration.
+  for (const key of [
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "OPENAI_API_KEY",
+    "CLAUDE_CODE_MAX_OUTPUT_TOKENS",
+    "MAX_THINKING_TOKENS",
+  ]) {
     delete env[key];
+  }
+  const outputBudget = positiveTokenBudget(maxOutputTokens);
+  const thinkingBudget = positiveTokenBudget(maxThinkingTokens);
+  const budgetEnv = {};
+  if (outputBudget !== null) {
+    budgetEnv.CLAUDE_CODE_MAX_OUTPUT_TOKENS = String(outputBudget);
+  }
+  if (thinkingBudget !== null) {
+    budgetEnv.MAX_THINKING_TOKENS = String(thinkingBudget);
   }
   return {
     ...env,
@@ -125,6 +156,7 @@ function childEnv({ runtimeHome, gatewayBaseUrl, gatewayToken, model, baseEnv = 
     ANTHROPIC_MODEL: model,
     CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
     DISABLE_TELEMETRY: "1",
+    ...budgetEnv,
   };
 }
 
@@ -137,6 +169,8 @@ export function buildClaudeCommand({
   gatewayBaseUrl,
   gatewayToken,
   maxTurns = 40,
+  maxOutputTokens = null,
+  maxThinkingTokens = null,
   executionImageDigest = null,
   command = "claude",
   baseEnv = process.env,
@@ -175,6 +209,8 @@ export function buildClaudeCommand({
       gatewayBaseUrl,
       gatewayToken,
       model: cliModel,
+      maxOutputTokens,
+      maxThinkingTokens,
       baseEnv,
     }),
     executionImageDigest,
@@ -287,6 +323,8 @@ export async function runClaudeCode({
   gatewayBaseUrl,
   gatewayToken,
   maxTurns = 40,
+  maxOutputTokens = null,
+  maxThinkingTokens = null,
   executionImageDigest = null,
   timeoutMs = 3600_000,
   command = "claude",
@@ -303,6 +341,8 @@ export async function runClaudeCode({
     gatewayBaseUrl,
     gatewayToken,
     maxTurns,
+    maxOutputTokens,
+    maxThinkingTokens,
     executionImageDigest,
     command,
     baseEnv,

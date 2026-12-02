@@ -23,7 +23,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from ..agent_timeout import MAX_AGENT_TIMEOUT_SECONDS, MIN_AGENT_TIMEOUT_SECONDS
 from ..config import Settings, get_settings
 from ..db import get_session
-from ..models import EVAL_RUN_STATUSES
+from ..models import EVAL_RUN_STATUSES, ModelConfig
 from ..services import agent_assets as asset_service
 from ..services import budget as budget_service
 from ..services import eval_templates as template_service
@@ -31,6 +31,7 @@ from ..services import evaluations as evaluation_service
 from ..services import identity
 from ..services import preflight as preflight_service
 from ..services import preparations as preparation_service
+from ..services.model_limits import resolve_model_budget
 from .dependencies import require_admin, require_session
 from .errors import error_detail
 
@@ -443,6 +444,11 @@ def create_evaluation(
                 status_code=422,
                 detail=error_detail("evaluation_invalid", "合成评测必须提供 case_keys"),
             )
+    model_config = (
+        session.get(ModelConfig, payload.model_config_id)
+        if payload.model_config_id
+        else None
+    )
     try:
         run, created = evaluation_service.create_synthetic_evaluation(
             session,
@@ -457,6 +463,7 @@ def create_evaluation(
             created_by=context.user.email,
             model_config_id=payload.model_config_id,
             model_name=payload.model_name,
+            model_limits_json=resolve_model_budget(model_config),
             model_budget_cny=payload.model_budget_cny,
             dataset_version_id=payload.dataset_version_id,
             runtime_key=payload.runtime_key,

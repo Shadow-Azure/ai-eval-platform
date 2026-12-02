@@ -63,6 +63,20 @@ import {
 const TERMINAL_SEQUENCE = 1_000_000;
 const TERMINAL_FAILURE_SEQUENCE = TERMINAL_SEQUENCE + 1;
 
+/** Issue #475: map the frozen task budget to the in-container smoke env. */
+function modelBudgetEnv(model) {
+  const env = {};
+  const output = Number(model?.max_output_tokens);
+  const thinking = Number(model?.max_thinking_tokens);
+  if (Number.isInteger(output) && output > 0) {
+    env.CLAUDE_MAX_OUTPUT_TOKENS = String(output);
+  }
+  if (Number.isInteger(thinking) && thinking > 0) {
+    env.CLAUDE_MAX_THINKING_TOKENS = String(thinking);
+  }
+  return env;
+}
+
 function parseArgs(argv) {
   const args = { dispatch: null, stateDir: ".runner-state", objectRoot: ".runner-objects", token: null, caseRunId: null };
   for (let index = 0; index < argv.length; index += 1) {
@@ -799,6 +813,7 @@ async function realCase(
       CLAUDE_GATEWAY_BASE_URL: task.model.anthropic_base_url,
       CLAUDE_GATEWAY_TOKEN: agentModelToken,
       CLAUDE_MODEL: task.model.name,
+      ...modelBudgetEnv(task.model),
       PROMPT: runtimeAdapter.buildPrompt({
         problem: composePrompt(task.prompt, task.prompt_suffix),
         workspace: datasetAdapter.workspacePath(),
@@ -1324,6 +1339,8 @@ async function realCase(
         exitStatus: agent.status,
         timedOut: Boolean(agent.timedOut) || agent.status === null,
         phase: "executing",
+        modelName: task.model?.name,
+        maxOutputTokens: task.model?.max_output_tokens,
       });
       console.error(JSON.stringify({ status: "case_failed", ...failure }));
       return {

@@ -46,6 +46,10 @@ node runner/scripts/real-task.mjs \
 - 子进程只从环境读取短期 token，不进入 argv 或日志；`RUNNER_HEARTBEAT_DISABLE=1` 可关闭。
 - 平台侧五类超时（排队、执行、评分、上传宽限、心跳）由对账 worker 收口；心跳只证明控制脚本存活，Agent stdout 静默不等于死亡。
 
+## 模型输出预算（M8 #475）
+
+任务 payload 的 `model.max_output_tokens` / `model.max_thinking_tokens` 来自模型凭据并在启动时冻结。`real-task.mjs` 把它们注入用例容器的 `CLAUDE_MAX_OUTPUT_TOKENS` / `CLAUDE_MAX_THINKING_TOKENS`，`claude-code-smoke.mjs` 再映射为 Claude Code 的 `CLAUDE_CODE_MAX_OUTPUT_TOKENS` / `MAX_THINKING_TOKENS`；未配置时不写这两个变量，`aliyun-bailian` 由平台按 131072 / 32768 默认。输出上限导致的退出由 `lib/failure-classify.mjs` 归类为 `model_output_limit`，不再落入 `agent_crashed`。
+
 ## 原生轨迹采集（M6-01）
 
 `real-task.mjs` 在用例结束时从隔离 HOME 的 `.claude/projects/` 收集主/子 Agent 的会话 JSONL 与 `*.meta.json`，连同 `trace/claude-stream.jsonl`、`trace/claude-stderr.log` 和失败诊断一起按 attempt 上传。`lib/trace-capture.mjs` 负责安全逻辑路径、digest、采集完整性判定与重复摘要去重；宿主绝对路径不进入清单。失败执行同样保留已生成文件，只有 stdout 时标记 `partial`。

@@ -99,6 +99,59 @@ test("terminalErrorText reads system/api_error but ignores unrelated records", (
   assert.doesNotMatch(text, /hello/);
 });
 
+test("an output token ceiling becomes model_output_limit with an action", () => {
+  // Shape copied from the b6c192fb trace: four max_tokens retries, then a
+  // synthetic assistant record carrying apiError=max_output_tokens.
+  const traceText = [
+    streamEvent({
+      type: "assistant",
+      message: { content: [{ type: "text", text: "partial" }], stop_reason: "max_tokens" },
+    }),
+    streamEvent({
+      type: "assistant",
+      model: "<synthetic>",
+      message: {
+        stop_reason: "stop_sequence",
+        content: [
+          {
+            type: "text",
+            text:
+              "API Error: Claude's response exceeded the 32000 output token maximum. " +
+              "To configure this behavior, set the CLAUDE_CODE_MAX_OUTPUT_TOKENS environment variable.",
+          },
+        ],
+      },
+      apiError: "max_output_tokens",
+      apiErrorParams: { cut: "output_limit" },
+      failedResponseHadNoToolCall: true,
+    }),
+  ].join("");
+  const failure = classifyAgentFailure({
+    traceText,
+    exitStatus: 1,
+    modelName: "qwen3.8-flash",
+    maxOutputTokens: 131072,
+  });
+  assert.equal(failure.code, "model_output_limit");
+  assert.equal(failure.retryable, false);
+  assert.match(failure.message, /qwen3\.8-flash/);
+  assert.match(failure.message, /131072 tokens/);
+  assert.match(failure.message, /最大输出 Token/);
+  assert.match(failure.message, /思考预算 Token/);
+  assert.match(failure.message, /32000 output token maximum/);
+});
+
+test("the structured apiError alone is enough without the English message", () => {
+  const traceText = streamEvent({
+    type: "assistant",
+    message: { content: [], stop_reason: "stop_sequence" },
+    apiError: "max_output_tokens",
+  });
+  const failure = classifyAgentFailure({ traceText, exitStatus: 1 });
+  assert.equal(failure.code, "model_output_limit");
+  assert.match(failure.message, /模型输出上限/);
+});
+
 test("buildFailureDetail keeps setup phase and redacts oversized messages", () => {
   const failure = buildFailureDetail({
     code: "asset_source_install_failed",

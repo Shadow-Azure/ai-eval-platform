@@ -33,6 +33,7 @@ from ..services import case_attempts, dataset_image_tarballs
 from ..services import runners as runner_service
 from ..services.case_attempts import CaseCallbackError
 from ..services.evaluations import DEFAULT_MAX_TURNS, SHARD_DISPATCH_TOPIC
+from ..services.model_limits import resolve_model_budget
 from ..services.object_store import ObjectMissing, ObjectStoreError, object_store_from_settings
 from ..services.runner_cache import runner_cache_key
 from ..services.runner_scripts_cache import (
@@ -1126,6 +1127,15 @@ def shard_tasks(
             "expected_metrics": (case.task_json or {}).get("expected_metrics", {}),
         }
 
+    # M8 (#475): the budget is frozen on the run. Legacy rows created before
+    # the column existed fall back to the live credential, which keeps the
+    # aliyun-bailian provider default working without a backfill.
+    budget_config = (
+        session.get(ModelConfig, run.model_config_id)
+        if run.model_config_id
+        else None
+    )
+    model_budget = run.model_limits_json or resolve_model_budget(budget_config)
     return {
         "ok": True,
         "eval_run_id": run.id,
@@ -1139,6 +1149,11 @@ def shard_tasks(
             "name": run.model_name,
             "openai_base_url": f"{gateway_base}/model-gateway/v1",
             "anthropic_base_url": f"{gateway_base}/model-gateway/anthropic",
+            "output_token_accounting": model_budget.get(
+                "output_token_accounting", "provider_default"
+            ),
+            "max_output_tokens": model_budget.get("max_output_tokens"),
+            "max_thinking_tokens": model_budget.get("max_thinking_tokens"),
         },
         # M8-31: run-wide agentic turn cap consumed by the runner env.
         "max_turns": run.max_turns or DEFAULT_MAX_TURNS,

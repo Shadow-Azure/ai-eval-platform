@@ -385,3 +385,63 @@ def test_temporary_configs_stay_out_of_the_public_catalog(client, model_env) -> 
     detail = client.get(f"/api/v1/model-configs/{temporary['id']}")
     assert detail.status_code == 200
     assert detail.json()["is_temporary"] is True
+
+
+def test_model_limits_round_trip_and_validation(client, model_env) -> None:
+    """Issue #475: the drawer's three optional budget fields are validated."""
+
+    config = _create_config(
+        client,
+        limits={
+            "output_token_accounting": "combined",
+            "max_output_tokens": 131072,
+            "max_thinking_tokens": 32768,
+            "custom_limit": "preserved",
+        },
+        provider="aliyun-bailian",
+    )
+    assert config["limits"] == {
+        "output_token_accounting": "combined",
+        "max_output_tokens": 131072,
+        "max_thinking_tokens": 32768,
+        "custom_limit": "preserved",
+    }
+
+    updated = client.patch(
+        f"/api/v1/model-configs/{config['id']}",
+        json={"limits": {"output_token_accounting": "separate", "max_output_tokens": 65536}},
+    )
+    assert updated.status_code == 200, updated.text
+    assert updated.json()["limits"] == {
+        "output_token_accounting": "separate",
+        "max_output_tokens": 65536,
+    }
+
+    combined_too_small = client.patch(
+        f"/api/v1/model-configs/{config['id']}",
+        json={
+            "limits": {
+                "output_token_accounting": "combined",
+                "max_output_tokens": 8192,
+                "max_thinking_tokens": 8192,
+            }
+        },
+    )
+    assert combined_too_small.status_code == 422
+    error = combined_too_small.json()["detail"]["error"]
+    assert error["code"] == "invalid_model_limits"
+    assert "max_thinking_tokens" in error["fields"]
+
+    thinking_without_output = client.patch(
+        f"/api/v1/model-configs/{config['id']}",
+        json={"limits": {"max_thinking_tokens": 4096}},
+    )
+    assert thinking_without_output.status_code == 422
+    assert "max_output_tokens" in thinking_without_output.json()["detail"]["error"]["fields"]
+
+    out_of_range = client.patch(
+        f"/api/v1/model-configs/{config['id']}",
+        json={"limits": {"max_output_tokens": 999}},
+    )
+    assert out_of_range.status_code == 422
+    assert "max_output_tokens" in out_of_range.json()["detail"]["error"]["fields"]

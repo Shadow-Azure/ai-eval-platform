@@ -9,6 +9,7 @@ export const FAILURE_LABELS: Record<string, string> = {
   model_rate_limited: "供应商限流",
   model_quota_exhausted: "配额耗尽",
   model_authentication_failed: "鉴权失败",
+  model_output_limit: "模型输出上限",
   model_unavailable: "模型不可用",
   model_overloaded: "供应商过载",
   agent_timeout: "Agent 超时",
