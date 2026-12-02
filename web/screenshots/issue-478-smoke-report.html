@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Issue #478 模板启动等待镜像就绪 · 浏览器冒烟</title>
+  <style>
+    :root{
+      color-scheme:light;
+      --bg:#f4f7fb;--card:#fff;--ink:#16202f;--ink2:#55637a;--ink3:#7b869b;
+      --line:#dde4ee;--accent:#2563eb;--accent-wash:#e8efff;--good:#157347;
+      --good-wash:#e7f6ee;--warn:#b45309;--warn-wash:#fff2dd;--bad:#c9282e;
+      --bad-wash:#ffeded;--mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+    }
+    *{box-sizing:border-box}
+    body{margin:0;background:radial-gradient(circle at 8% 0,#dbe9ff 0,transparent 32rem),radial-gradient(circle at 92% 4%,#e7f1ff 0,transparent 28rem),var(--bg);color:var(--ink);font:14px/1.65 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Noto Sans CJK SC",sans-serif}
+    main{max-width:1220px;margin:auto;padding:36px 28px 72px}
+    .hero{padding:30px 34px;border:1px solid #dbe3ee;border-radius:24px;background:rgba(255,255,255,.92);box-shadow:0 18px 44px #17202f12}
+    .eyebrow{margin:0;color:var(--accent);font-size:12px;font-weight:800;letter-spacing:.16em;text-transform:uppercase}
+    h1{margin:10px 0 8px;font-size:clamp(28px,4vw,44px);letter-spacing:-.04em}
+    .summary{margin:0;max-width:850px;color:var(--ink2);font-size:15px}
+    .meta{display:block;margin-top:8px;color:var(--ink3);font-size:12px}
+    .metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px;margin-top:26px}
+    .metric{padding:16px 18px;border:1px solid var(--line);border-radius:16px;background:#fafbfd}
+    .metric b{display:block;font-size:30px;letter-spacing:-.04em}
+    .metric span{display:block;margin-top:2px;color:var(--ink3);font-size:12px}
+    section{margin-top:28px}
+    .head{display:flex;align-items:baseline;justify-content:space-between;gap:16px;margin:0 4px 14px}
+    h2{margin:0;font-size:21px;letter-spacing:-.03em}
+    .head small{color:var(--ink3);white-space:nowrap}
+    .card{padding:22px;border:1px solid var(--line);border-radius:20px;background:var(--card);box-shadow:0 5px 22px #17202f08}
+    .facts{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px;margin:0}
+    .fact{padding:13px 16px;border:1px solid #eceff5;border-radius:12px;background:#fafbfd}
+    .fact dt{color:var(--ink3);font-size:11px;font-weight:700}
+    .fact dd{margin:3px 0 0;overflow-wrap:anywhere}
+    code{font-family:var(--mono);font-size:.9em;color:#29456d;overflow-wrap:anywhere}
+    .status{display:inline-flex;padding:3px 8px;border-radius:999px;font-size:11px;font-weight:800;white-space:nowrap;background:#eef1f6;color:var(--ink2)}
+    .status.pass,.status.fixed{background:var(--good-wash);color:var(--good)}
+    .status.warn,.status.manual{background:var(--warn-wash);color:var(--warn)}
+    .status.fail{background:var(--bad-wash);color:var(--bad)}
+    .tableWrap{overflow:auto;border:1px solid var(--line);border-radius:18px;background:var(--card);box-shadow:0 5px 22px #17202f08}
+    table{width:100%;min-width:920px;border-collapse:collapse}
+    th,td{padding:12px 15px;border-bottom:1px solid #edf0f5;text-align:left;vertical-align:top}
+    th{position:sticky;top:0;background:#fafbfe;color:var(--ink2);font-size:12px}
+    tr:last-child td{border-bottom:0}
+    tr:hover{background:#fcfdff}
+    .num{color:var(--ink3);font-family:var(--mono);font-size:12px}
+    .evidence{color:var(--ink3);font-size:12px}
+    .issues{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:14px}
+    .issueCard{padding:18px 21px;border:1px solid #ffcece;border-left:5px solid var(--bad);border-radius:16px;background:#fffbfb}
+    .issueCard h3{margin:0;color:#b91c1c;font-size:16px}
+    .issueCard p{margin:8px 0;color:var(--ink2)}
+    .issueCard dt{color:var(--ink3);font-size:11px;font-weight:700}
+    .issueCard dd{margin:2px 0 0;color:var(--ink2)}
+    .tag{float:right;padding:3px 8px;border-radius:999px;background:#fee4e4;color:#9a1b21;font-size:11px;font-weight:800}
+    .fixed{display:inline-flex;gap:5px;align-items:center;margin-top:11px;padding:6px 10px;border-radius:999px;background:var(--good-wash);color:var(--good);font-size:12px;font-weight:800}
+    .shots{display:grid;grid-template-columns:repeat(auto-fit,minmax(430px,1fr));gap:16px}
+    figure{margin:0;overflow:hidden;border:1px solid var(--line);border-radius:18px;background:#fff;box-shadow:0 6px 22px #17202f08}
+    figure.wide{grid-column:1/-1}
+    img{display:block;width:100%;max-height:500px;object-fit:contain;background:#eef2f7}
+    figcaption{display:flex;gap:9px;align-items:flex-start;padding:11px 14px;border-top:1px solid #edf0f5;background:#fafbfd;color:var(--ink2);font-size:12.5px}
+    figcaption b{flex:none;color:var(--ink)}
+    .issue-shot{border-color:#ffcece}
+    .conclusion{border:1px solid #c8e5d2;border-radius:20px;background:linear-gradient(135deg,#f2fbf6,white 54%)}
+    .conclusion.warn{border-color:#f1d9a4;background:linear-gradient(135deg,#fff8e8,white 54%)}
+    .conclusion.fail{border-color:#ffc9c9;background:linear-gradient(135deg,#fff5f5,white 54%)}
+    .conclusion ul{margin:12px 0 0;padding-left:20px;color:#344155}
+    .conclusion li+li{margin-top:7px}
+    .empty{padding:20px;text-align:center;color:var(--ink3);background:#fafbfd;border:1px dashed var(--line);border-radius:12px}
+    .foot{margin-top:24px;color:var(--ink3);font-size:12px;text-align:center}
+    @media(max-width:860px){main{padding:22px 14px 52px}.hero{padding:23px}.shots{grid-template-columns:1fr}.head{align-items:flex-start;flex-direction:column;gap:4px}}
+    @media print{body{background:white}main{max-width:none;padding:0}.card,.issueCard,figure,.tableWrap{box-shadow:none;break-inside:avoid}img{max-height:420px}}
+  </style>
+</head>
+<body>
+<main>
+  <header class="hero">
+    <p class="eyebrow">M8 #478 · Playwright + FastAPI + SQLite demo</p>
+    <h1>Issue #478 模板启动等待镜像就绪 · 浏览器冒烟</h1>
+    <p class="summary">本地真实控制面与 Vite 页面通过 Playwright 验证：模板启动确认页显示 6/10 运行时就绪；确认后进入等待镜像准备并轮询；4 个镜像就绪后自动继续创建评测；关闭等待不创建 launch；390px 视口无横向溢出。</p>
+    <span class="meta">2026-12-02 · 本地 macOS · Chromium 1187 · 1440×1000 / 390×844 · light</span>
+    <div class="metrics"><div class="metric"><b>10</b><span>冒烟场景</span></div><div class="metric"><b>0</b><span>代码缺陷</span></div><div class="metric"><b>1190</b><span>后端 pytest</span></div><div class="metric"><b>130</b><span>Node 测试</span></div></div>
+  </header>
+
+  <section>
+    <div class="head"><h2>Environment and Artifact</h2><small>2026-12-02 · 本地 macOS · Chromium 1187 · 1440×1000 / 390×844 · light</small></div>
+    <article class="card"><dl class="facts"><div class="fact"><dt>Issue</dt><dd>#478 模板启动等待镜像就绪</dd></div><div class="fact"><dt>PR</dt><dd>#479</dd></div><div class="fact"><dt>Branch</dt><dd>agent/image-not-ready-ed99fae67b15 @ 563dd9b</dd></div><div class="fact"><dt>Before baseline</dt><dd>origin/main @ e3a273f</dd></div><div class="fact"><dt>环境</dt><dd>FastAPI + SQLite demo + Vite 5 + Playwright Chromium</dd></div></dl></article>
+  </section>
+
+  <section>
+    <div class="head"><h2>Scenario Matrix</h2><small>1 info · 8 pass · 1 warn</small></div>
+    <div class="tableWrap"><table><table><thead><tr><th>#</th><th>Scenario</th><th>Result</th><th>Detail</th><th>Evidence</th></tr></thead><tbody><tr><td class="num">01</td><td>基线确认页</td><td><span class="status info">BASELINE</span></td><td>origin/main e3a273f 的同一 demo 模板确认页没有任何运行时就绪信息。</td><td class="evidence">issue-478-before-confirm.png</td></tr><tr><td class="num">02</td><td>改造后确认页</td><td><span class="status pass">PASS</span></td><td>确认页显示运行时就绪 6/10、准备中 4，并提示确认后会先等待镜像准备。</td><td class="evidence">issue-478-after-confirm.png</td></tr><tr><td class="num">03</td><td>确认后进入等待</td><td><span class="status pass">PASS</span></td><td>弹层标题变为「等待镜像准备」，渲染 RuntimeImagePrepCard、6/10 进度、逐镜像 chips、继续准备/重新检查。</td><td class="evidence">issue-478-after-waiting.png</td></tr><tr><td class="num">04</td><td>worker 离线提示</td><td><span class="status warn">WARN</span></td><td>心跳过期时确认页与等待卡片展示「镜像准备服务不可用」，不创建评测；恢复后重新检查可继续。</td><td class="evidence">issue-478-after-waiting-offline.png</td></tr><tr><td class="num">05</td><td>就绪后自动继续</td><td><span class="status pass">PASS</span></td><td>等待期间把 4 行 preparing 改为 ready，下一次 3s 轮询后自动 beginLaunch 并显示「评测已创建」，无需二次点击。</td><td class="evidence">issue-478-after-autocontinue.png</td></tr><tr><td class="num">06</td><td>关闭等待不启动</td><td><span class="status pass">PASS</span></td><td>等待态点击关闭后模态消失，eval-launches?template_id 计数保持 1（未新增）；服务端准备继续。</td><td class="evidence">API 计数断言：launches before=1, after close=1</td></tr><tr><td class="num">07</td><td>重新打开</td><td><span class="status pass">PASS</span></td><td>重新打开回到确认页并重新读取 readiness，不沿用上次等待会话。</td><td class="evidence">重新打开标题=从「…」启动？；body 含 6/10</td></tr><tr><td class="num">08</td><td>390px 窄屏</td><td><span class="status pass">PASS</span></td><td>弹层宽 374px、body/卡片 326px，卡片与按钮无横向溢出；准备详情抽屉宽度改为 min(640px, 100vw)。</td><td class="evidence">issue-478-after-waiting-narrow.png</td></tr><tr><td class="num">09</td><td>后端接口</td><td><span class="status pass">PASS</span></td><td>模板级 GET readiness、admin warmup/retry、选中用例、无 preparation/run 副作用、404/422 与 viewer 只读均有测试。</td><td class="evidence">pytest tests/backend: 1190 passed, 1 skipped</td></tr><tr><td class="num">10</td><td>前端构建</td><td><span class="status pass">PASS</span></td><td>tsc --noEmit + vite build 通过；仅有既有 &gt;500kB chunk 警告。</td><td class="evidence">cd web &amp;&amp; npm run build: exit 0</td></tr></tbody></table></table></div>
+  </section>
+
+  <section>
+    <div class="head"><h2>Issues and Observations</h2><small>P2 真实 Docker/OSS image-prep 未在本地冒烟中重跑</small></div>
+    <div class="issues"><article class="issueCard"><span class="tag">P2</span><h3>真实 Docker/OSS image-prep 未在本地冒烟中重跑</h3><dl><div><dt>Actual</dt><dd>本地用 demo SQLite 手动把 4 行 preparing 改为 ready，未真实拉取 1.2GB 镜像。</dd></div><div><dt>Expected</dt><dd>部署环境用真实 image-prep worker 走完 pull→save→upload→HEAD。</dd></div><div><dt>原因</dt><dd>本地冒烟聚焦控制面/弹层状态机；worker 链路由既有后端/worker 测试覆盖。</dd></div></dl><div class="fixed">Release-only manual check</div></article></div>
+  </section>
+
+  <section>
+    <div class="head"><h2>Evidence</h2><small>6 screenshots</small></div>
+    <div class="shots"><figure class="wide"><img loading="lazy" src="issue-478-before-confirm.png" alt="基线确认页没有运行时就绪信息"><figcaption><b>01 · Before 基线</b><span>origin/main e3a273f：确认页只显示执行/评分 digest，没有 6/10 运行时就绪与等待说明。</span></figcaption></figure><figure class="wide"><img loading="lazy" src="issue-478-after-confirm.png" alt="改造后确认页显示 6/10"><figcaption><b>02 · After 确认页</b><span>本分支：镜像依赖行显示运行时就绪 6/10 · 准备中 4，并提示确认后自动等待。</span></figcaption></figure><figure class="wide"><img loading="lazy" src="issue-478-after-waiting.png" alt="等待镜像准备 6/10"><figcaption><b>03 · 等待态</b><span>等待镜像准备：RuntimeImagePrepCard、6/10 进度、astropy chips、继续准备/重新检查。</span></figcaption></figure><figure class="wide"><img loading="lazy" src="issue-478-after-waiting-offline.png" alt="镜像准备服务不可用提示"><figcaption><b>04 · worker 离线</b><span>心跳过期时显示具体 message，不创建评测；恢复后可重新检查继续。</span></figcaption></figure><figure class="wide"><img loading="lazy" src="issue-478-after-autocontinue.png" alt="就绪后自动创建评测"><figcaption><b>05 · 自动继续</b><span>4 个镜像就绪后自动进入启动进度并显示评测已创建，无需二次点击。</span></figcaption></figure><figure class="issue"><img loading="lazy" src="issue-478-after-waiting-narrow.png" alt="390px 窄屏等待态"><figcaption><b>06 · 390px</b><span>窄屏下弹层与卡片无横向溢出，按钮换行可点击。</span></figcaption></figure></div>
+  </section>
+
+  <section>
+    <div class="head"><h2>Automated Coverage Assessment</h2><small>3 areas reviewed</small></div>
+    <div class="tableWrap"><table><table><thead><tr><th>Area</th><th>Coverage</th><th>Conclusion</th><th>Recommendation</th></tr></thead><tbody><tr><td></td><td></td><td></td><td></td></tr><tr><td></td><td></td><td></td><td></td></tr><tr><td></td><td></td><td></td><td></td></tr></tbody></table></table></div>
+  </section>
+
+  <section>
+    <div class="head"><h2>Conclusion</h2><small>Ready with release-only worker check</small></div>
+    <article class="card conclusion pass"><p><strong>10 个场景通过，无代码缺陷；唯一 release-only 项是真实 Docker/OSS worker 拉取。</strong></p><ul><li>PR #479 的 UI 证据已覆盖 before/after、等待、自动继续与窄屏。</li><li>部署环境仍需用真实 image-prep worker 复跑一次 4 个新增镜像。</li></ul></article>
+  </section>
+
+  <p class="foot">Generated from Playwright browser evidence · demo data only · secrets redacted.</p>
+</main>
+</body>
+</html>

@@ -1,0 +1,132 @@
+{
+  "title": "Issue #478 模板启动等待镜像就绪 · 浏览器冒烟",
+  "eyebrow": "M8 #478 · Playwright + FastAPI + SQLite demo",
+  "summary": "本地真实控制面与 Vite 页面通过 Playwright 验证：模板启动确认页显示 6/10 运行时就绪；确认后进入等待镜像准备并轮询；4 个镜像就绪后自动继续创建评测；关闭等待不创建 launch；390px 视口无横向溢出。",
+  "meta": "2026-12-02 · 本地 macOS · Chromium 1187 · 1440×1000 / 390×844 · light",
+  "metrics": [
+    { "value": "10", "label": "冒烟场景" },
+    { "value": "0", "label": "代码缺陷" },
+    { "value": "1190", "label": "后端 pytest" },
+    { "value": "130", "label": "Node 测试" }
+  ],
+  "facts": [
+    { "label": "Issue", "value": "#478 模板启动等待镜像就绪" },
+    { "label": "PR", "value": "#479" },
+    { "label": "Branch", "value": "agent/image-not-ready-ed99fae67b15 @ 563dd9b" },
+    { "label": "Before baseline", "value": "origin/main @ e3a273f" },
+    { "label": "环境", "value": "FastAPI + SQLite demo + Vite 5 + Playwright Chromium" }
+  ],
+  "matrix": {
+    "columns": ["#", "Scenario", "Result", "Detail", "Evidence"],
+    "rows": [
+      {
+        "id": "01",
+        "name": "基线确认页",
+        "status": { "kind": "info", "label": "BASELINE" },
+        "detail": "origin/main e3a273f 的同一 demo 模板确认页没有任何运行时就绪信息。",
+        "evidence": ["issue-478-before-confirm.png"]
+      },
+      {
+        "id": "02",
+        "name": "改造后确认页",
+        "status": { "kind": "pass", "label": "PASS" },
+        "detail": "确认页显示运行时就绪 6/10、准备中 4，并提示确认后会先等待镜像准备。",
+        "evidence": ["issue-478-after-confirm.png"]
+      },
+      {
+        "id": "03",
+        "name": "确认后进入等待",
+        "status": { "kind": "pass", "label": "PASS" },
+        "detail": "弹层标题变为「等待镜像准备」，渲染 RuntimeImagePrepCard、6/10 进度、逐镜像 chips、继续准备/重新检查。",
+        "evidence": ["issue-478-after-waiting.png"]
+      },
+      {
+        "id": "04",
+        "name": "worker 离线提示",
+        "status": { "kind": "warn", "label": "WARN" },
+        "detail": "心跳过期时确认页与等待卡片展示「镜像准备服务不可用」，不创建评测；恢复后重新检查可继续。",
+        "evidence": ["issue-478-after-waiting-offline.png"]
+      },
+      {
+        "id": "05",
+        "name": "就绪后自动继续",
+        "status": { "kind": "pass", "label": "PASS" },
+        "detail": "等待期间把 4 行 preparing 改为 ready，下一次 3s 轮询后自动 beginLaunch 并显示「评测已创建」，无需二次点击。",
+        "evidence": ["issue-478-after-autocontinue.png"]
+      },
+      {
+        "id": "06",
+        "name": "关闭等待不启动",
+        "status": { "kind": "pass", "label": "PASS" },
+        "detail": "等待态点击关闭后模态消失，eval-launches?template_id 计数保持 1（未新增）；服务端准备继续。",
+        "evidence": ["API 计数断言：launches before=1, after close=1"]
+      },
+      {
+        "id": "07",
+        "name": "重新打开",
+        "status": { "kind": "pass", "label": "PASS" },
+        "detail": "重新打开回到确认页并重新读取 readiness，不沿用上次等待会话。",
+        "evidence": ["重新打开标题=从「…」启动？；body 含 6/10"]
+      },
+      {
+        "id": "08",
+        "name": "390px 窄屏",
+        "status": { "kind": "pass", "label": "PASS" },
+        "detail": "弹层宽 374px、body/卡片 326px，卡片与按钮无横向溢出；准备详情抽屉宽度改为 min(640px, 100vw)。",
+        "evidence": ["issue-478-after-waiting-narrow.png"]
+      },
+      {
+        "id": "09",
+        "name": "后端接口",
+        "status": { "kind": "pass", "label": "PASS" },
+        "detail": "模板级 GET readiness、admin warmup/retry、选中用例、无 preparation/run 副作用、404/422 与 viewer 只读均有测试。",
+        "evidence": ["pytest tests/backend: 1190 passed, 1 skipped"]
+      },
+      {
+        "id": "10",
+        "name": "前端构建",
+        "status": { "kind": "pass", "label": "PASS" },
+        "detail": "tsc --noEmit + vite build 通过；仅有既有 >500kB chunk 警告。",
+        "evidence": ["cd web && npm run build: exit 0"]
+      }
+    ]
+  },
+  "issues": [
+    {
+      "severity": "P2",
+      "title": "真实 Docker/OSS image-prep 未在本地冒烟中重跑",
+      "facts": [
+        { "label": "Actual", "value": "本地用 demo SQLite 手动把 4 行 preparing 改为 ready，未真实拉取 1.2GB 镜像。" },
+        { "label": "Expected", "value": "部署环境用真实 image-prep worker 走完 pull→save→upload→HEAD。" },
+        { "label": "原因", "value": "本地冒烟聚焦控制面/弹层状态机；worker 链路由既有后端/worker 测试覆盖。" }
+      ],
+      "state": { "kind": "manual", "label": "Release-only manual check" }
+    }
+  ],
+  "screenshots": [
+    { "src": "issue-478-before-confirm.png", "alt": "基线确认页没有运行时就绪信息", "label": "01 · Before 基线", "caption": "origin/main e3a273f：确认页只显示执行/评分 digest，没有 6/10 运行时就绪与等待说明。", "variant": "wide" },
+    { "src": "issue-478-after-confirm.png", "alt": "改造后确认页显示 6/10", "label": "02 · After 确认页", "caption": "本分支：镜像依赖行显示运行时就绪 6/10 · 准备中 4，并提示确认后自动等待。", "variant": "wide" },
+    { "src": "issue-478-after-waiting.png", "alt": "等待镜像准备 6/10", "label": "03 · 等待态", "caption": "等待镜像准备：RuntimeImagePrepCard、6/10 进度、astropy chips、继续准备/重新检查。", "variant": "wide" },
+    { "src": "issue-478-after-waiting-offline.png", "alt": "镜像准备服务不可用提示", "label": "04 · worker 离线", "caption": "心跳过期时显示具体 message，不创建评测；恢复后可重新检查继续。", "variant": "wide" },
+    { "src": "issue-478-after-autocontinue.png", "alt": "就绪后自动创建评测", "label": "05 · 自动继续", "caption": "4 个镜像就绪后自动进入启动进度并显示评测已创建，无需二次点击。", "variant": "wide" },
+    { "src": "issue-478-after-waiting-narrow.png", "alt": "390px 窄屏等待态", "label": "06 · 390px", "caption": "窄屏下弹层与卡片无横向溢出，按钮换行可点击。", "variant": "issue" }
+  ],
+  "coverage": {
+    "columns": ["Area", "Coverage", "Conclusion", "Recommendation"],
+    "rows": [
+      { "area": "后端模板镜像接口", "coverage": "UT", "conclusion": "auth/tenant/selected cases/warmup/retry/no side effects covered.", "recommendation": "Keep as PR gate." },
+      { "area": "前端状态机", "coverage": "Browser integration", "conclusion": "等待、自动继续、关闭、窄屏通过 Playwright 验证。", "recommendation": "Add a deterministic Playwright spec if the repo adds frontend test infra." },
+      { "area": "真实 image-prep worker", "coverage": "Manual / existing worker tests", "conclusion": "本地未真实拉取 1.2GB 镜像。", "recommendation": "部署后按 issue 验收一次真实 worker 路径。" }
+    ]
+  },
+  "conclusion": {
+    "kind": "pass",
+    "label": "Ready with release-only worker check",
+    "summary": "10 个场景通过，无代码缺陷；唯一 release-only 项是真实 Docker/OSS worker 拉取。",
+    "points": [
+      "PR #479 的 UI 证据已覆盖 before/after、等待、自动继续与窄屏。",
+      "部署环境仍需用真实 image-prep worker 复跑一次 4 个新增镜像。"
+    ]
+  },
+  "footer": "Generated from Playwright browser evidence · demo data only · secrets redacted."
+}
