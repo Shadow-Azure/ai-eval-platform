@@ -257,7 +257,7 @@ services:
         --host=unix:///var/run/docker.sock
         --data-root=/var/lib/docker
         --max-concurrent-downloads=$${IMAGE_PREP_DIND_MAX_CONCURRENT_DOWNLOADS:-8}
-        $${IMAGE_PREP_DIND_REGISTRY_MIRROR:+--registry-mirror=$$IMAGE_PREP_DIND_REGISTRY_MIRROR}
+        $${IMAGE_PREP_DIND_REGISTRY_MIRROR:+"--registry-mirror=$$IMAGE_PREP_DIND_REGISTRY_MIRROR"}
     command: []
     volumes:
       - ${DATASET_IMAGE_PREP_DATA_DIR:-/data/ai-eval-image-prep}/docker:/var/lib/docker

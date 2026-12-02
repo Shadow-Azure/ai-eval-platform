@@ -631,6 +631,31 @@ def test_retry_resets_only_requested_failed_rows(session: Session) -> None:
     assert b.attempts == 3
 
 
+# §6.7: requeueing a failed row must drop the stage residue its last attempt
+# left behind, otherwise the readiness UI renders a live stage on a row nobody
+# is working on.
+def test_retry_images_clears_stage_residue(session: Session) -> None:
+    settings = _settings()
+    artifacts.get_or_create_artifact(session, IMAGE_A, settings)
+    row = _artifact(session, IMAGE_A)
+    row.status = "failed"
+    row.error = "pull failed"
+    row.next_attempt_at = None
+    row.stage = "pull"
+    row.stage_updated_at = datetime.now(UTC)
+    row.progress_bytes = 4096
+    session.commit()
+
+    artifacts.retry_images(session, [IMAGE_A], settings)
+    session.commit()
+
+    row = _artifact(session, IMAGE_A)
+    assert row.status == "preparing"
+    assert row.stage is None
+    assert row.stage_updated_at is None
+    assert row.progress_bytes is None
+
+
 # ---------------------------------------------------------------------------
 # Preparation integration
 # ---------------------------------------------------------------------------
@@ -1293,3 +1318,8 @@ def test_image_prep_health_reports_worker_concurrency(
     assert health["concurrency"] == max(
         1, int(getattr(get_settings(), "dataset_image_prep_concurrency", 1) or 1)
     )
+
+    # §6.3: an outlier reported lane count is clamped to the worker's 1..4
+    # preparation_concurrency boundary, both when writing and reading.
+    record_image_prep_heartbeat(session, concurrency=9)
+    assert image_prep_health(session)["concurrency"] == 4

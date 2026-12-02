@@ -331,3 +331,108 @@ def test_probe_source_sends_basic_auth_when_configured() -> None:
 
     expected = base64.b64encode(b"puller:secret-token").decode("ascii")
     assert headers_seen["authorization"] == f"Basic {expected}"
+
+
+# ---------------------------------------------------------------------------
+# #481 review §6.1: token-auth registries answer Basic/anonymous probes with a
+# ``401 + WWW-Authenticate: Bearer …`` challenge; the probe must exchange it
+# for a token and retry instead of reporting AUTH_REQUIRED (which would drop
+# the source before ``docker login``/pull ever runs).
+# ---------------------------------------------------------------------------
+
+
+_CHALLENGE = (
+    'Bearer realm="https://auth.example.cn/token",service="registry.example.cn",'
+    'scope="repository:swebench/sweb.eval.x86_64.astropy_1776_astropy-12907:pull"'
+)
+
+
+def _bearer_challenge_source() -> dataset_images.RegistrySource:
+    source = dataset_images.parse_registry_source("registry.example.cn")
+    assert source is not None
+    return source
+
+
+def test_probe_source_exchanges_bearer_challenge_with_configured_auth() -> None:
+    import base64
+
+    requests: list[httpx.Request] = []
+    expected_basic = base64.b64encode(b"puller:secret-token").decode("ascii")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if request.url.host == "auth.example.cn":
+            # The token endpoint must carry the configured pull credentials as
+            # HTTP Basic plus the challenge's service/scope.
+            assert request.headers["authorization"] == f"Basic {expected_basic}"
+            assert request.url.params["service"] == "registry.example.cn"
+            assert request.url.params["scope"].startswith("repository:swebench/")
+            return httpx.Response(200, json={"token": "challenge-token"})
+        if len(requests) == 1:
+            return httpx.Response(401, headers={"WWW-Authenticate": _CHALLENGE})
+        assert request.headers["authorization"] == "Bearer challenge-token"
+        return httpx.Response(200, content=b"{}")
+
+    probe = dataset_images.probe_source(
+        "swebench/sweb.eval.x86_64.astropy_1776_astropy-12907:latest",
+        dataset_images.source_from_mapping(
+            {
+                "name": "ACR",
+                "registry": "registry.example.cn",
+                "auth": {"username": "puller", "password": "secret-token"},
+            }
+        ),
+        timeout=0.1,
+        client=_client(handler),
+    )
+    assert probe.status == dataset_images.FOUND
+    assert probe.http_status == 200
+    # Exactly one manifest retry: Basic probe -> 401 challenge, then Bearer.
+    assert len([r for r in requests if r.url.host == "registry.example.cn"]) == 2
+
+
+def test_probe_source_reports_auth_required_when_bearer_retry_still_401s() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "auth.example.cn":
+            return httpx.Response(200, json={"access_token": "bad-creds-token"})
+        return httpx.Response(401, headers={"WWW-Authenticate": _CHALLENGE})
+
+    probe = dataset_images.probe_source(
+        "swebench/sweb.eval.x86_64.astropy_1776_astropy-12907:latest",
+        dataset_images.source_from_mapping(
+            {
+                "name": "ACR",
+                "registry": "registry.example.cn",
+                "auth": {"username": "puller", "password": "wrong"},
+            }
+        ),
+        timeout=0.1,
+        client=_client(handler),
+    )
+    # Wrong credentials stay AUTH_REQUIRED so the source keeps being skipped.
+    assert probe.status == dataset_images.AUTH_REQUIRED
+    assert probe.http_status == 401
+
+
+def test_probe_source_anonymous_bearer_challenge_fetches_token_without_basic() -> None:
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if request.url.host == "auth.example.cn":
+            # Anonymous flow: no Basic header on the token request.
+            assert "authorization" not in request.headers
+            return httpx.Response(200, json={"token": "anon-token"})
+        if len(requests) == 1:
+            return httpx.Response(401, headers={"WWW-Authenticate": _CHALLENGE})
+        assert request.headers["authorization"] == "Bearer anon-token"
+        return httpx.Response(200, content=b"{}")
+
+    probe = dataset_images.probe_source(
+        "swebench/sweb.eval.x86_64.astropy_1776_astropy-12907:latest",
+        _bearer_challenge_source(),
+        timeout=0.1,
+        client=_client(handler),
+    )
+    assert probe.status == dataset_images.FOUND
+    assert probe.http_status == 200

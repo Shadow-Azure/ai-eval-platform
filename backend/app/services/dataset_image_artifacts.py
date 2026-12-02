@@ -335,6 +335,12 @@ def reap_stale_preparing(
             error=STALE_PREPARING_ERROR,
             next_attempt_at=None,
             lease_owner=None,
+            # §6.7: a reaped row has no live attempt left; clear the stage so
+            # the readiness UI stops rendering one (SQLite bulk update takes
+            # literal NULLs).
+            stage=None,
+            stage_updated_at=None,
+            progress_bytes=None,
         )
         # Bulk update: SQLite returns naive datetimes, so never evaluate the
         # comparison in Python (same reason as the requeue bulk update).
@@ -633,6 +639,11 @@ def retry_images(
             row.error = None
             row.claimed_at = None
             row.lease_owner = None
+            # §6.7: drop any stage residue the failed attempt left behind so
+            # the requeued row does not render a stale live stage.
+            row.stage = None
+            row.stage_updated_at = None
+            row.progress_bytes = None
         session.flush()
     return readiness(session, refs, settings, recheck=False, enqueue=False)
 

@@ -102,7 +102,7 @@ test("image-prep profile survives deploys and is isolated from the app network",
   );
   assert.ok(
     dind.includes(
-      "$${IMAGE_PREP_DIND_REGISTRY_MIRROR:+--registry-mirror=$$IMAGE_PREP_DIND_REGISTRY_MIRROR}",
+      '$${IMAGE_PREP_DIND_REGISTRY_MIRROR:+"--registry-mirror=$$IMAGE_PREP_DIND_REGISTRY_MIRROR"}',
     ),
     "the mirror flag must be appended only when the mirror is configured",
   );

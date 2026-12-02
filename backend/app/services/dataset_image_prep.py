@@ -875,6 +875,12 @@ def sweep(
                     row.next_attempt_at = now
                     row.claimed_at = None
                     row.lease_owner = None
+                    # §6.7: the interrupted attempt is over — no live stage may
+                    # survive the reclaim, otherwise the readiness UI would
+                    # keep rendering a pull that no process is running.
+                    row.stage = None
+                    row.stage_updated_at = None
+                    row.progress_bytes = None
             session.commit()
 
     work_dir = Path(settings.dataset_image_prep_work_dir)

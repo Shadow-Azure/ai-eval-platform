@@ -49,6 +49,12 @@ UNUSABLE_SOURCE_STATUSES = frozenset({NOT_FOUND, AUTH_REQUIRED, RATE_LIMITED})
 MAX_REPORT_CASES = 200
 _DOCKER_HUB_HOSTS = {"docker.io", "index.docker.io", "registry-1.docker.io"}
 _INSTANCE_RE = re.compile(r"^(?P<org>[^_]+)__(?P<repo>.+)-(?P<issue>[0-9]+)$")
+# ``WWW-Authenticate: Bearer realm="…" ,service="…",scope="…"`` challenge
+# parameters (RFC 6750). Quoted values may contain commas, so pairs are matched
+# with a regex instead of a naive split.
+_BEARER_CHALLENGE_PARAM_RE = re.compile(
+    r'([A-Za-z][A-Za-z0-9_-]*)\s*=\s*(?:"([^"]*)"|([^\s,"]+))'
+)
 
 
 class DatasetImageUnavailable(Exception):
@@ -415,7 +421,9 @@ def source_from_mapping(
         if stored is not None and stored.auth is not None and stored.auth.username == auth.username:
             auth = RegistryAuth(username=auth.username, password=stored.auth.password)
         else:
-            raise ValueError(f"镜像源 {name} 的认证密码为空且无法继承已保存的凭据")
+            raise ValueError(
+                f"镜像源 {name} 的认证密码为空且无法继承已保存的凭据（源名称或用户名变更后需重新输入密码）"
+            )
     return RegistrySource(
         name=name[:200],
         registry=parsed.registry,
@@ -641,6 +649,73 @@ def _docker_hub_token(client: httpx.Client, repository: str, timeout: float) -> 
     return token if isinstance(token, str) and token else None
 
 
+def _parse_bearer_challenge(header: str) -> dict[str, str]:
+    """Parse a ``Bearer realm="…"`` challenge into lowercase-keyed params.
+
+    Returns ``{realm, service, scope}``-style pairs (only those present); an
+    empty dict when the header is missing or not a Bearer challenge.
+    """
+
+    text = (header or "").strip()
+    if not text.lower().startswith("bearer"):
+        return {}
+    params: dict[str, str] = {}
+    for match in _BEARER_CHALLENGE_PARAM_RE.finditer(text[len("bearer") :]):
+        key = match.group(1).lower()
+        if not key:
+            continue
+        value = match.group(2) if match.group(2) is not None else (match.group(3) or "")
+        params[key] = value
+    return params
+
+
+def _fetch_bearer_token(
+    client: httpx.Client,
+    *,
+    realm: str,
+    service: str,
+    scope: str,
+    timeout: float,
+    auth: RegistryAuth | None,
+) -> str | None:
+    """Exchange a challenge's parameters for one Bearer token.
+
+    Standard Docker Registry v2 token flow: GET the realm with ``service``
+    (and ``scope`` when known); configured pull credentials ride along as
+    HTTP Basic — the only role Basic still plays against token-auth
+    registries. Any HTTP/network error or a payload without a ``token`` /
+    ``access_token`` string yields ``None`` and the probe keeps the original
+    401 outcome.
+    """
+
+    params: dict[str, str] = {"service": service}
+    if scope:
+        params["scope"] = scope
+    headers: dict[str, str] = {}
+    if auth is not None:
+        encoded = base64.b64encode(
+            f"{auth.username}:{auth.password}".encode("utf-8")
+        ).decode("ascii")
+        headers["Authorization"] = f"Basic {encoded}"
+    try:
+        response = client.get(realm, params=params, headers=headers, timeout=timeout)
+    except httpx.HTTPError:
+        return None
+    if response.status_code != 200:
+        return None
+    try:
+        payload = response.json()
+    except ValueError:
+        return None
+    if not isinstance(payload, dict):
+        return None
+    for key in ("token", "access_token"):
+        token = payload.get(key)
+        if isinstance(token, str) and token:
+            return token
+    return None
+
+
 def _manifest_url(source: RegistrySource, repository: str, ref: str) -> str:
     path = f"/v2/{quote(repository, safe='/')}/manifests/{quote(ref, safe=':@')}"
     return f"https://{source.registry}{path}"
@@ -688,6 +763,35 @@ def probe_source(
                 headers=headers,
                 timeout=timeout,
             )
+            # #481: token-auth registries (ACR, 1ms.run, ...) ignore HTTP Basic
+            # and answer anonymous *and* Basic requests with a
+            # ``401 + WWW-Authenticate: Bearer realm="…"`` challenge. Exchange
+            # the challenge parameters for a token — anonymously, or with the
+            # configured credentials as Basic — and retry the manifest once;
+            # the retried response decides the probe status. Without this the
+            # 401 would mark the source AUTH_REQUIRED and ``docker login`` /
+            # pull would never run for token-auth sources.
+            if response.status_code == 401:
+                challenge = _parse_bearer_challenge(
+                    response.headers.get("WWW-Authenticate") or ""
+                )
+                realm = challenge.get("realm")
+                if realm:
+                    token = _fetch_bearer_token(
+                        client,
+                        realm=realm,
+                        service=challenge.get("service", ""),
+                        scope=challenge.get("scope", ""),
+                        timeout=timeout,
+                        auth=source.auth,
+                    )
+                    if token:
+                        headers["Authorization"] = f"Bearer {token}"
+                        response = client.get(
+                            _manifest_url(source, repository, ref),
+                            headers=headers,
+                            timeout=timeout,
+                        )
         except httpx.TimeoutException:
             return SourceProbe(source=source, status=ERROR, error="探测超时")
         except httpx.HTTPError as exc:

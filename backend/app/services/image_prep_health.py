@@ -102,7 +102,9 @@ def record_image_prep_heartbeat(
     )
     detail = {
         "enabled": bool(enabled),
-        "concurrency": max(1, lanes),
+        # Clamp to the worker's 1..4 preparation_concurrency boundary so an
+        # outlier caller value can never advertise more lanes than exist.
+        "concurrency": max(1, min(4, lanes)),
         **image_prep_queue_counts(session),
     }
     beat = session.get(ServiceHeartbeat, IMAGE_PREP_HEARTBEAT_NAME)
@@ -167,10 +169,12 @@ def image_prep_health(
     )
     raw_concurrency = (beat.detail_json or {}).get("concurrency") if beat else None
     try:
-        concurrency = max(1, int(raw_concurrency))
+        # Same 1..4 clamp as the write side: a heartbeat row recorded by an
+        # older/buggy worker must not inflate the reported lane count.
+        concurrency = max(1, min(4, int(raw_concurrency)))
     except (TypeError, ValueError):
         concurrency = max(
-            1, int(getattr(settings, "dataset_image_prep_concurrency", 1) or 1)
+            1, min(4, int(getattr(settings, "dataset_image_prep_concurrency", 1) or 1))
         )
 
     return {

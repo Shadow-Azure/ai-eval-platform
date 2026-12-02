@@ -652,6 +652,11 @@ def test_startup_sweep_cleans_an_interrupted_preparing_row_and_fresh_tarball(
     row.claimed_at = datetime.now(UTC) - timedelta(minutes=5)
     row.lease_owner = "old-host:1"
     row.local_cleanup = "pending"
+    # §6.7: the interrupted attempt leaves stage residue behind; the startup
+    # reclaim must clear it along with the lease.
+    row.stage = "pull"
+    row.stage_updated_at = datetime.now(UTC) - timedelta(minutes=5)
+    row.progress_bytes = 4096
     session.commit()
     # Interrupted pulls leave a fresh tar behind; startup must not wait for the
     # 1h stale cutoff.
@@ -674,6 +679,9 @@ def test_startup_sweep_cleans_an_interrupted_preparing_row_and_fresh_tarball(
     assert abs((_utc(row.next_attempt_at) - now).total_seconds()) < 1
     assert row.claimed_at is None
     assert row.lease_owner is None
+    assert row.stage is None
+    assert row.stage_updated_at is None
+    assert row.progress_bytes is None
 
 
 def test_startup_sweep_reclaims_an_active_lease_but_periodic_does_not(
