@@ -4986,7 +4986,32 @@ function openCredentialDrawer() {
       <div class="field" style="margin-bottom:14px"><label class="required">Base URL</label><input class="input mono" value="https://api.minimax.chat/v1" /></div>
       <div class="field" style="margin-bottom:14px"><label class="required">模型名</label><input class="input" value="MiniMax-M2.1" /></div>
       <div class="field" style="margin-bottom:14px"><label class="required">API Key</label><input class="input mono" type="password" placeholder="sk-..." /><span class="hint">保存后只显示掩码。是否有效会在提交时验证。</span></div>
-      <div class="switch-row"><div><strong>设为默认模型</strong><div class="small muted">发起评测时优先选中</div></div><button class="switch" data-action="toggle-switch"></button></div>
+      <div style="margin-top:18px;padding-top:14px;border-top:1px solid var(--line)">
+        <div class="row-between">
+          <div><strong>输出与思考预算</strong><div class="small muted">可选。不同服务商对 max_tokens 的口径不同；留空沿用运行时默认。</div></div>
+          <span class="tag tag-neutral">高级</span>
+        </div>
+        <div class="field" style="margin-top:12px">
+          <label>输出上限口径</label>
+          <select class="select">
+            <option>跟随服务商默认（不改动）</option>
+            <option selected>思维链计入输出上限（合并计数）</option>
+            <option>思维链单独预算（分开计数）</option>
+          </select>
+          <span class="hint">qwen3.8-flash 等合并计数模型：max_tokens 同时限制回复与思维链；分开计数模型把思考预算单独处理，具体以服务商为准。</span>
+        </div>
+        <div class="field-row" style="margin-top:12px">
+          <div class="field"><label>最大输出 Token</label><input class="input mono" value="131072" /><span class="hint">写入 CLAUDE_CODE_MAX_OUTPUT_TOKENS</span></div>
+          <div class="field"><label>思考预算 Token</label><input class="input mono" value="32768" /><span class="hint">写入 MAX_THINKING_TOKENS</span></div>
+        </div>
+        <div class="review-box" style="margin-top:12px">
+          <div class="row-between"><span class="small muted">预算口径</span><span class="tag tag-primary">思考 + 回复共用 131,072</span></div>
+          <div class="row-between" style="margin-top:7px"><span class="small muted">预计回复可用</span><strong>98,304 token</strong></div>
+          <div class="row-between" style="margin-top:7px"><span class="small muted">写入 Runner</span><span class="mono small" style="text-align:right">CLAUDE_CODE_MAX_OUTPUT_TOKENS=131072<br />MAX_THINKING_TOKENS=32768</span></div>
+        </div>
+        <div class="banner" style="margin-top:12px">${icon("alert", 15)}<div>已启动的评测使用启动时冻结的配置；修改只影响之后发起的评测。</div></div>
+      </div>
+      <div class="switch-row" style="margin-top:14px"><div><strong>设为默认模型</strong><div class="small muted">发起评测时优先选中</div></div><button class="switch" data-action="toggle-switch"></button></div>
       <div class="banner" style="margin-top:16px">${icon("shield", 15)}<div>Key 在数据库中加密存储；平台不会把长期 Key 写入 Runner 机器。</div></div>
     `,
     footer: `<button class="btn" data-action="close-modal">取消</button><button class="btn btn-primary" data-action="save-credential">验证并保存</button>`,
