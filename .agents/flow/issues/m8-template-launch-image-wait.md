@@ -6,7 +6,7 @@
 kind: issue
 milestone: m8
 priority: P1
-status: ready
+status: done
 scope:
   - .agents/flow/issues/m8-template-launch-image-wait.*
   - backend/app/api/eval_templates.py
