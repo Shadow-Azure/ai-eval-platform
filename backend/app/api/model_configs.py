@@ -26,6 +26,7 @@ from ..models import Credential, ModelConfig, ModelUsage, utcnow
 from ..money import MICRO, Money
 from ..secrets import SecretBoxError, get_secret_box, mask_secret
 from ..seed import ensure_default_scope
+from ..services.model_limits import ModelLimitsError, normalize_limits
 from .dependencies import require_admin
 
 router = APIRouter(tags=["models"])
@@ -275,6 +276,18 @@ def _validate_api_style(api_style: str) -> str:
     return api_style
 
 
+def _validate_limits(limits: dict) -> dict:
+    try:
+        return normalize_limits(limits)
+    except ModelLimitsError as error:
+        raise _error(
+            422,
+            "invalid_model_limits",
+            "输出与思考预算配置无效",
+            fields={error.field: error.message},
+        ) from error
+
+
 @router.post("/api/v1/credentials", status_code=201, dependencies=[Depends(require_admin)])
 def create_credential(
     body: CredentialCreate, session: Session = Depends(get_session)
@@ -388,7 +401,7 @@ def create_model_config(
         base_url=_validate_base_url(body.base_url),
         model_name=body.model_name,
         api_style=body.api_style,
-        limits_json=body.limits,
+        limits_json=_validate_limits(body.limits),
         pricing_json=body.pricing,
         is_temporary=body.is_temporary,
         owner_eval_run_id=body.owner_eval_run_id,
@@ -478,6 +491,8 @@ def patch_model_config(
         updates["base_url"] = _validate_base_url(updates["base_url"])
     if "api_style" in updates:
         updates["api_style"] = _validate_api_style(updates["api_style"])
+    if "limits" in updates:
+        updates["limits"] = _validate_limits(updates["limits"])
     for field, value in updates.items():
         if field == "limits":
             config.limits_json = value

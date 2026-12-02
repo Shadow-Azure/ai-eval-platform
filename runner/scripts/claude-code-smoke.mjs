@@ -5,7 +5,9 @@
  * Expected environment:
  *   CLAUDE_GATEWAY_BASE_URL, CLAUDE_GATEWAY_TOKEN, CLAUDE_MODEL,
  *   WORKSPACE (default .), RUNTIME_HOME (default <workspace>/.runtime/claude-home),
- *   PROMPT (default a deterministic smoke prompt), MAX_TURNS (default 8).
+ *   PROMPT (default a deterministic smoke prompt), MAX_TURNS (default 8),
+ *   CLAUDE_MAX_OUTPUT_TOKENS / CLAUDE_MAX_THINKING_TOKENS (optional budget
+ *   frozen on the run; mapped to the Claude Code env variables).
  */
 import { mkdirSync } from "node:fs";
 import { resolve } from "node:path";
@@ -16,6 +18,11 @@ const workspace = resolve(process.env.WORKSPACE || ".");
 const runtimeHome = resolve(process.env.RUNTIME_HOME || `${workspace}/.runtime/claude-home`);
 mkdirSync(runtimeHome, { recursive: true });
 
+function tokenBudget(value) {
+  const number = Number(value);
+  return Number.isInteger(number) && number > 0 ? number : null;
+}
+
 try {
   const result = await runClaudeCode({
     prompt: process.env.PROMPT || "Reply with the single word: pong. Do not modify files.",
@@ -25,6 +32,8 @@ try {
     gatewayBaseUrl: process.env.CLAUDE_GATEWAY_BASE_URL,
     gatewayToken: process.env.CLAUDE_GATEWAY_TOKEN,
     maxTurns: Number(process.env.MAX_TURNS || 8),
+    maxOutputTokens: tokenBudget(process.env.CLAUDE_MAX_OUTPUT_TOKENS),
+    maxThinkingTokens: tokenBudget(process.env.CLAUDE_MAX_THINKING_TOKENS),
     executionImageDigest: process.env.EXECUTION_IMAGE_DIGEST || null,
     timeoutMs: Number(process.env.TIMEOUT_MS || 600_000),
   });

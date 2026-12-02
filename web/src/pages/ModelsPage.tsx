@@ -86,6 +86,9 @@ interface ModelFormValues {
   credential_mode?: "new" | "existing";
   credential_id?: string;
   secret?: string;
+  output_token_accounting?: string;
+  max_output_tokens?: number;
+  max_thinking_tokens?: number;
   test_after_save?: boolean;
 }
 
@@ -111,6 +114,21 @@ function apiStyleLabel(style: string): string {
   return style;
 }
 
+const BUDGET_FIELDS = [
+  "output_token_accounting",
+  "max_output_tokens",
+  "max_thinking_tokens",
+] as const;
+
+const ACCOUNTING_OPTIONS = [
+  { value: "provider_default", label: "跟随服务商默认（不改动）" },
+  { value: "combined", label: "思维链计入输出上限（合并计数）" },
+  { value: "separate", label: "思维链单独预算（分开计数）" },
+];
+
+const MIN_BUDGET_TOKENS = 1024;
+const MAX_BUDGET_TOKENS = 262144;
+
 const FIELD_LABELS: Record<string, string> = {
   base_url: "Base URL",
   secret: "API Key",
@@ -119,6 +137,10 @@ const FIELD_LABELS: Record<string, string> = {
   api_style: "API 协议",
   credential_id: "凭据",
   provider: "服务商",
+  output_token_accounting: "输出上限口径",
+  max_output_tokens: "最大输出 Token",
+  max_thinking_tokens: "思考预算 Token",
+  limits: "输出与思考预算",
 };
 
 function fieldLabel(field: string): string {
@@ -134,6 +156,27 @@ function errorMessage(error: unknown): string {
 function readPrice(pricing: Record<string, unknown>, key: string): number | undefined {
   const value = pricing[key];
   return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+}
+
+function readLimitInt(limits: Record<string, unknown>, key: string): number | undefined {
+  const value = limits[key];
+  return typeof value === "number" && Number.isInteger(value) ? value : undefined;
+}
+
+function readAccounting(limits: Record<string, unknown>): string {
+  const value = limits.output_token_accounting;
+  return typeof value === "string" && value ? value : "provider_default";
+}
+
+function accountingLabel(accounting: string): string {
+  return (
+    ACCOUNTING_OPTIONS.find((item) => item.value === accounting)?.label ??
+    "跟随服务商默认（不改动）"
+  );
+}
+
+function formatTokens(value: number): string {
+  return value.toLocaleString("zh-CN");
 }
 
 function pricingText(pricing: Record<string, unknown>): string | null {
@@ -217,6 +260,17 @@ function ModelConfigDrawer({
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<{ message: string; code: string | null } | null>(null);
   const credentialMode = Form.useWatch("credential_mode", form) ?? "new";
+  const accounting = Form.useWatch("output_token_accounting", form) ?? "provider_default";
+  const maxOutput = Form.useWatch("max_output_tokens", form) ?? undefined;
+  const maxThinking = Form.useWatch("max_thinking_tokens", form) ?? undefined;
+  const replyAvailable =
+    accounting === "combined" && maxOutput !== undefined && maxThinking !== undefined
+      ? Math.max(0, maxOutput - maxThinking)
+      : maxOutput;
+  const budgetEnv = [
+    maxOutput !== undefined ? `CLAUDE_CODE_MAX_OUTPUT_TOKENS=${maxOutput}` : null,
+    maxThinking !== undefined ? `MAX_THINKING_TOKENS=${maxThinking}` : null,
+  ].filter((item): item is string => item !== null);
 
   useEffect(() => {
     if (!open) return;
@@ -232,6 +286,9 @@ function ModelConfigDrawer({
         input_price: readPrice(config.pricing, "input_per_1m"),
         output_price: readPrice(config.pricing, "output_per_1m"),
         credential_id: config.credential_id ?? undefined,
+        output_token_accounting: readAccounting(config.limits),
+        max_output_tokens: readLimitInt(config.limits, "max_output_tokens"),
+        max_thinking_tokens: readLimitInt(config.limits, "max_thinking_tokens"),
         test_after_save: true,
       });
     } else {
@@ -239,6 +296,7 @@ function ModelConfigDrawer({
         provider: "openai",
         api_style: "openai",
         credential_mode: "new",
+        output_token_accounting: "provider_default",
         test_after_save: true,
       });
     }
@@ -256,10 +314,50 @@ function ModelConfigDrawer({
     } catch {
       return;
     }
+    const output = values.max_output_tokens;
+    const thinking = values.max_thinking_tokens;
+    if (thinking !== undefined && output === undefined) {
+      form.setFields([
+        {
+          name: "max_output_tokens",
+          errors: ["设置思考预算时请同时填写最大输出 Token"],
+        },
+      ]);
+      return;
+    }
+    if (
+      values.output_token_accounting === "combined" &&
+      output !== undefined &&
+      thinking !== undefined &&
+      output <= thinking
+    ) {
+      form.setFields([
+        {
+          name: "max_thinking_tokens",
+          errors: ["合并计数时思考预算必须小于最大输出 Token"],
+        },
+      ]);
+      return;
+    }
     setSaving(true);
     setError(null);
     try {
       const pricing: Record<string, number> = {};
+      const limits: Record<string, unknown> =
+        mode === "edit" && config ? { ...config.limits } : {};
+      for (const key of BUDGET_FIELDS) delete limits[key];
+      if (
+        values.output_token_accounting &&
+        values.output_token_accounting !== "provider_default"
+      ) {
+        limits.output_token_accounting = values.output_token_accounting;
+      }
+      if (typeof values.max_output_tokens === "number") {
+        limits.max_output_tokens = values.max_output_tokens;
+      }
+      if (typeof values.max_thinking_tokens === "number") {
+        limits.max_thinking_tokens = values.max_thinking_tokens;
+      }
       if (typeof values.input_price === "number") {
         pricing.input_per_1m = values.input_price;
       }
@@ -275,6 +373,7 @@ function ModelConfigDrawer({
           model_name: values.model_name.trim(),
           api_style: values.api_style,
           pricing,
+          ...(Object.keys(limits).length ? { limits } : {}),
         };
         saved =
           values.credential_mode === "existing"
@@ -289,6 +388,7 @@ function ModelConfigDrawer({
           model_name: values.model_name.trim(),
           api_style: values.api_style,
           pricing,
+          limits,
         };
         if (values.credential_id && values.credential_id !== config.credential_id) {
           patch.credential_id = values.credential_id;
@@ -450,6 +550,119 @@ function ModelConfigDrawer({
             style={{ marginBottom: 16 }}
           />
         ) : null}
+        <div
+          style={{
+            marginTop: 18,
+            paddingTop: 14,
+            borderTop: "1px solid var(--line)",
+          }}
+        >
+          <div
+            style={{
+              display: "flex",
+              justifyContent: "space-between",
+              alignItems: "flex-start",
+              gap: 12,
+            }}
+          >
+            <div>
+              <strong>输出与思考预算</strong>
+              <div className="small muted">
+                可选。不同服务商对 max_tokens 的口径不同；留空沿用运行时默认。
+              </div>
+            </div>
+            <Tag>高级</Tag>
+          </div>
+          <Form.Item
+            name="output_token_accounting"
+            label="输出上限口径"
+            style={{ marginTop: 12, marginBottom: 4 }}
+          >
+            <Select options={ACCOUNTING_OPTIONS} />
+          </Form.Item>
+          <div className="small muted" style={{ marginBottom: 10 }}>
+            qwen3.8-flash 等合并计数模型：max_tokens 同时限制回复与思维链；分开计数模型把思考预算单独处理，具体以服务商为准。
+          </div>
+          {accounting === "combined" &&
+          maxOutput !== undefined &&
+          maxThinking === undefined ? (
+            <div className="small" style={{ color: "var(--warning)", marginBottom: 10 }}>
+              未填写思考预算时，Claude Code 会把思考预算设为最大输出 - 1，可能只剩 1 token 给回复；建议显式填写。
+            </div>
+          ) : null}
+          <div className="field-row">
+            <Form.Item
+              name="max_output_tokens"
+              label="最大输出 Token"
+              extra="写入 CLAUDE_CODE_MAX_OUTPUT_TOKENS"
+            >
+              <InputNumber
+                min={MIN_BUDGET_TOKENS}
+                max={MAX_BUDGET_TOKENS}
+                step={1024}
+                style={{ width: "100%" }}
+                placeholder="运行时默认"
+              />
+            </Form.Item>
+            <Form.Item
+              name="max_thinking_tokens"
+              label="思考预算 Token"
+              extra="写入 MAX_THINKING_TOKENS"
+            >
+              <InputNumber
+                min={MIN_BUDGET_TOKENS}
+                max={MAX_BUDGET_TOKENS}
+                step={1024}
+                style={{ width: "100%" }}
+                placeholder="运行时默认"
+              />
+            </Form.Item>
+          </div>
+          <div
+            className="review-box"
+            style={{ background: "var(--canvas)", borderRadius: 8, padding: 12 }}
+          >
+            <div style={{ display: "flex", justifyContent: "space-between", gap: 12 }}>
+              <span className="small muted">预算口径</span>
+              <span className="tag tag-primary">{accountingLabel(accounting)}</span>
+            </div>
+            <div
+              style={{
+                display: "flex",
+                justifyContent: "space-between",
+                gap: 12,
+                marginTop: 7,
+              }}
+            >
+              <span className="small muted">预计回复可用</span>
+              <strong>
+                {replyAvailable !== undefined
+                  ? `${formatTokens(replyAvailable)} token`
+                  : "运行时默认"}
+              </strong>
+            </div>
+            <div
+              style={{
+                display: "flex",
+                justifyContent: "space-between",
+                gap: 12,
+                marginTop: 7,
+              }}
+            >
+              <span className="small muted">写入 Runner</span>
+              <span
+                className="mono small"
+                style={{ textAlign: "right", whiteSpace: "pre-line" }}
+              >
+                {budgetEnv.length ? budgetEnv.join("\n") : "不写入环境变量"}
+              </span>
+            </div>
+          </div>
+          <div className="banner" style={{ marginTop: 12 }}>
+            <Icon name="shield" size={16} />
+            <div>已启动的评测使用启动时冻结的配置；修改只影响之后发起的评测。</div>
+          </div>
+        </div>
         <Form.Item name="test_after_save" valuePropName="checked">
           <Checkbox>保存后测试连通性</Checkbox>
         </Form.Item>

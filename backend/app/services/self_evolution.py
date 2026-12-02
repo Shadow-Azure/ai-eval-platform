@@ -66,6 +66,7 @@ FAILURE_LABELS = {
     "model_rate_limited": "模型供应商限流",
     "model_quota_exhausted": "模型配额耗尽",
     "model_authentication_failed": "模型鉴权失败",
+    "model_output_limit": "模型输出上限",
     "model_unavailable": "模型供应商不可用",
     "model_overloaded": "模型供应商过载",
     "agent_timeout": "Agent 执行超时",

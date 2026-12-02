@@ -6,7 +6,7 @@ English | [中文](m8-spot-oss-image-tarball.md)
 kind: issue
 milestone: m8
 priority: P1
-status: in-progress
+status: done
 scope:
   - backend/**
   - runner/**

@@ -45,6 +45,23 @@ test("missing asset snapshot is an explicit empty object, never undefined", () =
   assert.equal(task.runtime_key, "claude-code");
 });
 
+test("run-wide model budget is copied onto every case task", () => {
+  const tasks = buildCaseTasks({
+    ...payload,
+    model: {
+      ...payload.model,
+      output_token_accounting: "combined",
+      max_output_tokens: 131072,
+      max_thinking_tokens: 32768,
+    },
+  });
+  for (const task of tasks.values()) {
+    assert.equal(task.model.output_token_accounting, "combined");
+    assert.equal(task.model.max_output_tokens, 131072);
+    assert.equal(task.model.max_thinking_tokens, 32768);
+  }
+});
+
 test("run-wide max turns is copied onto every case task", () => {
   const tasks = buildCaseTasks({ ...payload, max_turns: 640 });
   for (const task of tasks.values()) {

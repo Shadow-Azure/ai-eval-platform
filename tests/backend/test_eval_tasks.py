@@ -11,6 +11,7 @@ from app.models import (
     DatasetVersion,
     EvalCaseRun,
     EvalRun,
+    ModelConfig,
     Outbox,
     ResourcePool,
     Runner,
@@ -138,6 +139,11 @@ def test_create_real_evaluation_freezes_case_task(client, session: Session) -> N
             "model_name": "MiniMax-M2.7-highspeed",
             "api_style": "anthropic",
             "secret": "sk-real-test-123456",
+            "limits": {
+                "output_token_accounting": "combined",
+                "max_output_tokens": 131072,
+                "max_thinking_tokens": 32768,
+            },
         },
     ).json()
     pool = session.scalar(select(ResourcePool).where(ResourcePool.name.like("pool-%")))
@@ -160,6 +166,13 @@ def test_create_real_evaluation_freezes_case_task(client, session: Session) -> N
     assert body["dataset_version_id"] == version.id
     assert body["runtime_key"] == "claude-code"
     assert body["execution_image_digest"] == "sha256:" + "b" * 64
+    stored = session.get(EvalRun, body["id"])
+    assert stored is not None
+    assert stored.model_limits_json == {
+        "output_token_accounting": "combined",
+        "max_output_tokens": 131072,
+        "max_thinking_tokens": 32768,
+    }
 
     case = session.scalar(select(EvalCaseRun).where(EvalCaseRun.eval_run_id == body["id"]))
     assert case is not None
@@ -270,3 +283,71 @@ def test_shard_tasks_includes_frozen_asset_snapshot(eval_env, session: Session, 
         "init_command": "openspec init",
     }
     assert snapshot["bundle_url"].startswith("http://")
+
+
+def test_shard_tasks_returns_frozen_model_budget(eval_env, session: Session, client) -> None:
+    """Issue #475: the tasks response carries the budget frozen on the run."""
+
+    run = session.get(EvalRun, eval_env["run_id"])
+    assert run is not None
+    run.model_limits_json = {
+        "output_token_accounting": "combined",
+        "max_output_tokens": 131072,
+        "max_thinking_tokens": 32768,
+    }
+    session.commit()
+    outbox = session.scalar(select(Outbox).where(Outbox.aggregate_id == eval_env["run_id"]))
+    assert outbox is not None
+    response = client.get(
+        f"/runner/v1/shards/{eval_env['shard']}/tasks",
+        params={
+            "eval_run_id": eval_env["run_id"],
+            "attempt": 1,
+            "dispatch_key": outbox.dispatch_key,
+        },
+        headers=auth(eval_env),
+    )
+    assert response.status_code == 200, response.text
+    model = response.json()["model"]
+    assert model["output_token_accounting"] == "combined"
+    assert model["max_output_tokens"] == 131072
+    assert model["max_thinking_tokens"] == 32768
+
+
+def test_shard_tasks_legacy_run_uses_live_provider_default(
+    eval_env, session: Session, client
+) -> None:
+    """A run created before the column still gets the aliyun-bailian default."""
+
+    run = session.get(EvalRun, eval_env["run_id"])
+    assert run is not None
+    config = ModelConfig(
+        tenant_id=run.tenant_id,
+        project_id=run.project_id,
+        provider="aliyun-bailian",
+        display_name="qwen3.8-flash",
+        base_url="https://dashscope.aliyuncs.com/api/v2/apps",
+        model_name="qwen3.8-flash",
+        api_style="anthropic",
+        limits_json={},
+    )
+    session.add(config)
+    session.flush()
+    run.model_config_id = config.id
+    run.model_limits_json = {}
+    session.commit()
+    outbox = session.scalar(select(Outbox).where(Outbox.aggregate_id == eval_env["run_id"]))
+    assert outbox is not None
+    response = client.get(
+        f"/runner/v1/shards/{eval_env['shard']}/tasks",
+        params={
+            "eval_run_id": eval_env["run_id"],
+            "attempt": 1,
+            "dispatch_key": outbox.dispatch_key,
+        },
+        headers=auth(eval_env),
+    )
+    assert response.status_code == 200, response.text
+    model = response.json()["model"]
+    assert model["max_output_tokens"] == 131072
+    assert model["max_thinking_tokens"] == 32768

@@ -46,6 +46,7 @@ import { getDatasetAdapter, getRuntimeAdapter } from "../lib/adapters.mjs";
 import { composePrompt } from "../lib/prompt.mjs";
 import { startHeartbeatSidecar, stopHeartbeatSidecar } from "./heartbeat-agent.mjs";
 import { buildCaseTasks } from "../lib/task-payload.mjs";
+import { modelBudgetEnv } from "../lib/model-budget.mjs";
 import { imageCandidates, sourceLabel } from "../lib/image-sources.mjs";
 import { loadImageTarballWithRefresh } from "../lib/image-tarball.mjs";
 import { runCommand } from "../lib/run-command.mjs";
@@ -799,6 +800,7 @@ async function realCase(
       CLAUDE_GATEWAY_BASE_URL: task.model.anthropic_base_url,
       CLAUDE_GATEWAY_TOKEN: agentModelToken,
       CLAUDE_MODEL: task.model.name,
+      ...modelBudgetEnv(task.model),
       PROMPT: runtimeAdapter.buildPrompt({
         problem: composePrompt(task.prompt, task.prompt_suffix),
         workspace: datasetAdapter.workspacePath(),
@@ -1324,6 +1326,8 @@ async function realCase(
         exitStatus: agent.status,
         timedOut: Boolean(agent.timedOut) || agent.status === null,
         phase: "executing",
+        modelName: task.model?.name,
+        maxOutputTokens: task.model?.max_output_tokens,
       });
       console.error(JSON.stringify({ status: "case_failed", ...failure }));
       return {

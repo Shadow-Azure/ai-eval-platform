@@ -74,6 +74,43 @@ test("builds a structured command without a shell and strips provider keys", () 
   }
 });
 
+test("writes the frozen output and thinking budget into the child env", () => {
+  const workspace = mkdtempSync(join(tmpdir(), "claude-budget-"));
+  const base = {
+    prompt: "fix it",
+    model: "qwen3.8-flash",
+    workspace,
+    runtimeHome: join(workspace, "home"),
+    gatewayBaseUrl: "http://127.0.0.1:8000/model-gateway/anthropic",
+    gatewayToken: "v1.token.signature",
+  };
+  const withBudget = buildClaudeCommand({
+    ...base,
+    maxOutputTokens: 131072,
+    maxThinkingTokens: 32768,
+    baseEnv: {
+      ...process.env,
+      CLAUDE_CODE_MAX_OUTPUT_TOKENS: "1",
+      MAX_THINKING_TOKENS: "2",
+    },
+  });
+  assert.equal(withBudget.env.CLAUDE_CODE_MAX_OUTPUT_TOKENS, "131072");
+  assert.equal(withBudget.env.MAX_THINKING_TOKENS, "32768");
+
+  // Unconfigured models keep the historical Claude Code defaults, and an
+  // inherited operator value cannot leak into the run.
+  const withoutBudget = buildClaudeCommand({
+    ...base,
+    baseEnv: {
+      ...process.env,
+      CLAUDE_CODE_MAX_OUTPUT_TOKENS: "1",
+      MAX_THINKING_TOKENS: "2",
+    },
+  });
+  assert.equal(withoutBudget.env.CLAUDE_CODE_MAX_OUTPUT_TOKENS, undefined);
+  assert.equal(withoutBudget.env.MAX_THINKING_TOKENS, undefined);
+});
+
 test("maps native stream JSONL to minimal live events", () => {
   const lines = [
     JSON.stringify({ type: "system", session_id: "s1", model: "m" }),

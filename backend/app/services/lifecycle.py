@@ -97,6 +97,9 @@ PERMANENT_FAILURE_CODES = frozenset(
         "credential_unavailable",
         "model_quota_exhausted",
         "model_authentication_failed",
+        # The same credential with the same budget will hit the same ceiling;
+        # the operator must raise the output budget, not retry.
+        "model_output_limit",
         "agent_crashed",
         "agent_timeout",
         "asset_source_install_failed",

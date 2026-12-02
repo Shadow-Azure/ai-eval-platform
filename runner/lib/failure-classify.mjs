@@ -7,7 +7,8 @@
  * completion callback and score report carry:
  *
  *   code       model_rate_limited / model_quota_exhausted /
- *              model_authentication_failed / agent_timeout / agent_crashed
+ *              model_authentication_failed / model_output_limit /
+ *              agent_timeout / agent_crashed
  *   message    upstream原文 + HTTP status + request_id (bounded, redacted)
  *   phase      executing / assets / checkout / scoring
  *   retryable  provider rate limit only; quota/auth/crash stay permanent
@@ -28,6 +29,8 @@ const AUTH_RE =
   /authentication|unauthori[sz]ed|invalid\s+(?:api\s*)?key|permission[_\s-]?denied|鉴权|认证失败|无权限/i;
 const TIMEOUT_RE =
   /timed?\s*out|timeout|etimedout|operation\s+timed?\s*out|deadline\s+exceeded|超时/i;
+const OUTPUT_LIMIT_RE =
+  /max[_-]?output[_-]?tokens|output[_-]?limit|output token maximum|exceeded the \d+ output token maximum|max_tokens[^\n]*(?:exceed|limit)|输出上限/i;
 const REQUEST_ID_RE =
   /(?:x-request-id|request[_-]?id)["']?\s*[:=]\s*["']?([A-Za-z0-9][A-Za-z0-9._:-]{2,})/i;
 const HTTP_STATUS_RE = /(?:HTTP\s*|status\s*["']?\s*[:=]\s*["']?)([1-5][0-9]{2})\b/i;
@@ -43,6 +46,9 @@ function oneLine(value, limit = MAX_MESSAGE) {
 function recordText(record) {
   if (typeof record === "string") return record;
   if (!record || typeof record !== "object") return "";
+  if (Array.isArray(record)) {
+    return record.map(recordText).filter(Boolean).join(" ");
+  }
   const pieces = [];
   for (const key of ["error", "message", "content", "result", "detail", "text", "type", "code"]) {
     const value = record[key];
@@ -50,6 +56,13 @@ function recordText(record) {
     else if (value && typeof value === "object") pieces.push(recordText(value));
   }
   return pieces.filter(Boolean).join(" ");
+}
+
+/** Claude Code emits a synthetic assistant message when it gives up. */
+function outputLimitMarker(record) {
+  if (!record || typeof record !== "object") return false;
+  if (record.apiError === "max_output_tokens") return true;
+  return record.apiErrorParams?.cut === "output_limit";
 }
 
 /**
@@ -82,7 +95,11 @@ export function terminalErrorText(traceText, stderr = "") {
       .filter(Boolean)
       .join(" ");
     const lineText = [detail, meta].filter(Boolean).join(" ");
-    if (type === "system" && (subtype === "api_error" || subtype === "error")) {
+    if (outputLimitMarker(record)) {
+      // The synthetic assistant record carries the explanation in
+      // message.content[].text, not in a top-level error field.
+      candidates.push([lineText, record.apiError].filter(Boolean).join(" "));
+    } else if (type === "system" && (subtype === "api_error" || subtype === "error")) {
       candidates.push(lineText);
     } else if (type === "result" && (record.is_error === true || record.subtype === "error")) {
       candidates.push(lineText);
@@ -100,7 +117,8 @@ export function terminalErrorText(traceText, stderr = "") {
     QUOTA_RE.test(text) ||
     RATE_RE.test(text) ||
     AUTH_RE.test(text) ||
-    TIMEOUT_RE.test(text);
+    TIMEOUT_RE.test(text) ||
+    OUTPUT_LIMIT_RE.test(text);
   if (!text || (!hasSignal && stderrText)) {
     text = [text, stderrText].filter(Boolean).join(" ");
   }
@@ -119,9 +137,20 @@ function httpStatusFrom(text) {
   return value >= 100 && value <= 599 ? value : null;
 }
 
-function describe(code, text, { exitStatus, httpStatus } = {}) {
+function describe(code, text, { exitStatus, httpStatus, modelName, maxOutputTokens } = {}) {
   const status = httpStatus ? `HTTP ${httpStatus}` : "";
   switch (code) {
+    case "model_output_limit": {
+      const limit = Number(maxOutputTokens);
+      const model = typeof modelName === "string" && modelName.trim() ? modelName.trim() : "";
+      const details = [model, Number.isInteger(limit) && limit > 0 ? `${limit} tokens` : ""]
+        .filter(Boolean)
+        .join(" / ");
+      const head = details ? `模型输出上限（${details}）` : "模型输出上限";
+      return oneLine(
+        `${head}：${text}。请在该模型凭据中调大「最大输出 Token」，或降低「思考预算 Token」。`,
+      );
+    }
     case "model_quota_exhausted":
       return oneLine(`模型供应商 429 配额耗尽${status && status !== "HTTP 429" ? `（${status}）` : ""}：${text}`);
     case "model_rate_limited":
@@ -158,6 +187,8 @@ export function classifyAgentFailure({
   exitStatus = null,
   timedOut = false,
   phase = "executing",
+  modelName = null,
+  maxOutputTokens = null,
 } = {}) {
   const text = terminalErrorText(traceText, `${stderr}\n${stdout}`) || oneLine(stderr || stdout, 4000);
   const httpStatus = httpStatusFrom(text);
@@ -166,6 +197,10 @@ export function classifyAgentFailure({
 
   if (timedOut) {
     code = "agent_timeout";
+  } else if (OUTPUT_LIMIT_RE.test(text)) {
+    // A combined reply+thinking window hits its ceiling deterministically; the
+    // same credential will fail the same way, so this is not retryable.
+    code = "model_output_limit";
   } else if (httpStatus === 401 || httpStatus === 403 || AUTH_RE.test(text)) {
     code = "model_authentication_failed";
   } else if (typeof httpStatus === "number" && httpStatus >= 500) {
@@ -192,7 +227,12 @@ export function classifyAgentFailure({
       : code === "model_authentication_failed"
         ? 401
         : null);
-  const message = describe(code, text || "", { exitStatus, httpStatus: effectiveStatus });
+  const message = describe(code, text || "", {
+    exitStatus,
+    httpStatus: effectiveStatus,
+    modelName,
+    maxOutputTokens,
+  });
   const failure = {
     code,
     message,
