@@ -6,7 +6,7 @@
 kind: issue
 milestone: m10
 priority: P0
-status: in-progress
+status: done
 scope:
   - .agents/flow/issues/m10-template-launch-progress.md
   - .agents/flow/issues/m10-template-launch-progress.en.md
