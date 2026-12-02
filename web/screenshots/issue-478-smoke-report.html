@@ -77,14 +77,14 @@
   <header class="hero">
     <p class="eyebrow">M8 #478 · Playwright + FastAPI + SQLite demo</p>
     <h1>Issue #478 模板启动等待镜像就绪 · 浏览器冒烟</h1>
-    <p class="summary">本地真实控制面与 Vite 页面通过 Playwright 验证：模板启动确认页显示 6/10 运行时就绪；确认后进入等待镜像准备并轮询；4 个镜像就绪后自动继续创建评测；关闭等待不创建 launch；390px 视口无横向溢出。</p>
+    <p class="summary">本地真实控制面与 Vite 页面通过 Playwright 验证：模板启动确认页显示 6/10 运行时就绪；确认后进入等待镜像准备并轮询；4 个镜像就绪后自动继续创建评测；关闭等待不创建 launch；390px 视口无横向溢出；恢复 image_not_ready 失败回到等待，readiness 不可读时可「仍然启动」。</p>
     <span class="meta">2026-12-02 · 本地 macOS · Chromium 1187 · 1440×1000 / 390×844 · light</span>
     <div class="metrics"><div class="metric"><b>12</b><span>冒烟场景</span></div><div class="metric"><b>0</b><span>代码缺陷</span></div><div class="metric"><b>1190</b><span>后端 pytest</span></div><div class="metric"><b>130</b><span>Node 测试</span></div></div>
   </header>
 
   <section>
     <div class="head"><h2>Environment and Artifact</h2><small>2026-12-02 · 本地 macOS · Chromium 1187 · 1440×1000 / 390×844 · light</small></div>
-    <article class="card"><dl class="facts"><div class="fact"><dt>Issue</dt><dd>#478 模板启动等待镜像就绪</dd></div><div class="fact"><dt>PR</dt><dd>#479</dd></div><div class="fact"><dt>Branch</dt><dd>agent/image-not-ready-ed99fae67b15 @ 563dd9b</dd></div><div class="fact"><dt>Before baseline</dt><dd>origin/main @ e3a273f</dd></div><div class="fact"><dt>环境</dt><dd>FastAPI + SQLite demo + Vite 5 + Playwright Chromium</dd></div></dl></article>
+    <article class="card"><dl class="facts"><div class="fact"><dt>Issue</dt><dd>#478 模板启动等待镜像就绪</dd></div><div class="fact"><dt>PR</dt><dd>#479</dd></div><div class="fact"><dt>Branch</dt><dd>agent/image-not-ready-ed99fae67b15 @ bd2cbe2</dd></div><div class="fact"><dt>Before baseline</dt><dd>origin/main @ e3a273f</dd></div><div class="fact"><dt>环境</dt><dd>FastAPI + SQLite demo + Vite 5 + Playwright Chromium</dd></div></dl></article>
   </section>
 
   <section>
@@ -109,7 +109,7 @@
 
   <section>
     <div class="head"><h2>Conclusion</h2><small>Ready with release-only worker check</small></div>
-    <article class="card conclusion pass"><p><strong>10 个场景通过，无代码缺陷；唯一 release-only 项是真实 Docker/OSS worker 拉取。</strong></p><ul><li>PR #479 的 UI 证据已覆盖 before/after、等待、自动继续与窄屏。</li><li>部署环境仍需用真实 image-prep worker 复跑一次 4 个新增镜像。</li></ul></article>
+    <article class="card conclusion pass"><p><strong>12 个场景通过，无代码缺陷；唯一 release-only 项是真实 Docker/OSS worker 拉取。</strong></p><ul><li>PR #479 的 UI 证据已覆盖 before/after、等待、自动继续与窄屏。</li><li>部署环境仍需用真实 image-prep worker 复跑一次 4 个新增镜像。</li></ul></article>
   </section>
 
   <p class="foot">Generated from Playwright browser evidence · demo data only · secrets redacted.</p>

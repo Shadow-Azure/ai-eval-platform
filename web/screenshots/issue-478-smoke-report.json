@@ -1,7 +1,7 @@
 {
   "title": "Issue #478 模板启动等待镜像就绪 · 浏览器冒烟",
   "eyebrow": "M8 #478 · Playwright + FastAPI + SQLite demo",
-  "summary": "本地真实控制面与 Vite 页面通过 Playwright 验证：模板启动确认页显示 6/10 运行时就绪；确认后进入等待镜像准备并轮询；4 个镜像就绪后自动继续创建评测；关闭等待不创建 launch；390px 视口无横向溢出。",
+  "summary": "本地真实控制面与 Vite 页面通过 Playwright 验证：模板启动确认页显示 6/10 运行时就绪；确认后进入等待镜像准备并轮询；4 个镜像就绪后自动继续创建评测；关闭等待不创建 launch；390px 视口无横向溢出；恢复 image_not_ready 失败回到等待，readiness 不可读时可「仍然启动」。",
   "meta": "2026-12-02 · 本地 macOS · Chromium 1187 · 1440×1000 / 390×844 · light",
   "metrics": [
     {
@@ -32,7 +32,7 @@
     },
     {
       "label": "Branch",
-      "value": "agent/image-not-ready-ed99fae67b15 @ 563dd9b"
+      "value": "agent/image-not-ready-ed99fae67b15 @ bd2cbe2"
     },
     {
       "label": "Before baseline",
@@ -304,7 +304,7 @@
   "conclusion": {
     "kind": "pass",
     "label": "Ready with release-only worker check",
-    "summary": "10 个场景通过，无代码缺陷；唯一 release-only 项是真实 Docker/OSS worker 拉取。",
+    "summary": "12 个场景通过，无代码缺陷；唯一 release-only 项是真实 Docker/OSS worker 拉取。",
     "points": [
       "PR #479 的 UI 证据已覆盖 before/after、等待、自动继续与窄屏。",
       "部署环境仍需用真实 image-prep worker 复跑一次 4 个新增镜像。"

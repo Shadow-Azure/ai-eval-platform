@@ -909,6 +909,12 @@ export function TemplateLaunchModal({
     progress?.elapsed_seconds ?? 0,
     Math.max(0, Math.floor((clock - startedAt) / 1000)),
   );
+  // #478 review follow-up: if the readiness snapshot cannot be read (or the
+  // first read hangs), the waiting state must still have an explicit exit.
+  // Normal image preparation is allowed to run longer; only an unknown
+  // snapshot or a failed poll exposes the fallback launch.
+  const canForceLaunch =
+    Boolean(readinessError) || (readiness === null && elapsed >= 60);
   const percent =
     mode === "done" ? 100 : progress?.progress_percent ?? (pending ? 8 : 12);
   const phaseLabel =
@@ -1177,6 +1183,7 @@ export function TemplateLaunchModal({
             <span className="launch-waiting-elapsed"> 已等待 {elapsed} 秒。</span>
           </p>
           {readiness ? (
+            <>
             <RuntimeImagePrepCard
               readiness={readiness}
               error={readinessError}
@@ -1185,6 +1192,25 @@ export function TemplateLaunchModal({
               onRetry={() => void runImageAction("retry")}
               onRecheck={() => void runImageAction("recheck")}
             />
+            {canForceLaunch ? (
+              <div className="banner warning" style={{ marginTop: 12 }}>
+                <Icon name="alert" size={15} />
+                <div>
+                  <strong>镜像状态读取失败。</strong>{" "}
+                  {readinessError ?? "轮询超过 60 秒未返回"}；可以继续等待，或直接启动由后端兜底。
+                  <div style={{ marginTop: 8 }}>
+                    <Button
+                      size="small"
+                      onClick={forceLaunch}
+                      disabled={pending || imageBusy !== null}
+                    >
+                      仍然启动
+                    </Button>
+                  </div>
+                </div>
+              </div>
+            ) : null}
+            </>
           ) : (
             <div className="review-box image-prep-card">
               <div className="image-prep-head">
@@ -1235,15 +1261,21 @@ export function TemplateLaunchModal({
                 >
                   <Icon name="search" size={13} /> 重新检查
                 </Button>
-                {readinessError ? (
-                  <Button size="small" onClick={forceLaunch}>
+                {canForceLaunch ? (
+                  <Button
+                    size="small"
+                    onClick={forceLaunch}
+                    disabled={pending || imageBusy !== null}
+                  >
                     仍然启动
                   </Button>
                 ) : null}
               </div>
-              {readinessError ? (
+              {canForceLaunch ? (
                 <p className="small muted" style={{ margin: "8px 0 0" }}>
-                  无法读取镜像状态时仍可直接启动；后端会在创建评测前继续校验，未就绪会返回可重试的 image_not_ready。
+                  {readinessError
+                    ? "无法读取镜像状态时仍可直接启动；后端会在创建评测前继续校验，未就绪会返回可重试的 image_not_ready。"
+                    : "镜像状态读取超过 60 秒仍未返回；可以继续等待，或直接启动由后端兜底。"}
                 </p>
               ) : null}
             </div>
