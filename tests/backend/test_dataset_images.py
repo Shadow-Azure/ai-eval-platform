@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import httpx
+import pytest
 from app.config import Settings
 from app.services import dataset_images
 
@@ -184,7 +185,9 @@ def test_record_source_result_success_resets_the_cooldown() -> None:
     ) == set()
 
 
-def test_order_sources_by_health_skips_cooling_sources() -> None:
+def test_order_sources_by_health_skips_cooling_sources(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     dataset_images.reset_source_stats()
     sources = _two_sources()
     stats = {
@@ -198,6 +201,13 @@ def test_order_sources_by_health_skips_cooling_sources() -> None:
         }
     }
 
+    # Canned probes: the ordering helper must not touch the network in tests.
+    def fake_probe(image, source, *, timeout):
+        return dataset_images.SourceProbe(
+            source=source, status=dataset_images.FOUND, http_status=200, elapsed_ms=1
+        )
+
+    monkeypatch.setattr(dataset_images, "probe_source", fake_probe)
     ordering = dataset_images.order_sources_by_health(
         "swebench/sweb.eval.x86_64.astropy_1776_astropy-12907:latest",
         sources,
