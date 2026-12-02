@@ -53,7 +53,7 @@ CLI 生成型资产源在冻结快照时自动缓存 install 命令里的归档 
 npm install -g "$ASSET_ARTIFACT_DIR/codespec-1.3.1.tgz"
 ```
 
-API 为快照制品签发内网 presigned URL，外网固定 Runner 使用同一响应的公网回退。install 阶段默认使用 `https://registry.npmmirror.com` 拉取依赖，可用 `REAL_TASK_ASSET_NPM_REGISTRY` 覆盖；瞬态失败最多重试 3 次（5s/15s 退避、每次 180 秒，单次上限可用 `REAL_TASK_ASSET_INSTALL_TIMEOUT_MS` 覆盖），确定性错误立即失败。资产源页面按 install 命令里是否含归档 URL 展示“将命中”或“无可缓存 URL”。确认命中看 Runner 日志 `asset_artifacts_ready`（`cache=oss`、`install_command_rewritten`）与 case trace 的 `diagnostics/asset-artifacts.json`。
+API 为快照制品签发内网 presigned URL，外网固定 Runner 使用同一响应的公网回退。install 阶段默认使用 `https://registry.npmmirror.com` 拉取依赖，可用 `REAL_TASK_ASSET_NPM_REGISTRY` 覆盖（registry 与 CDN 均绕过出口代理）；瞬态失败最多重试 3 次（5s/15s 退避、每次 180 秒，单次上限可用 `REAL_TASK_ASSET_INSTALL_TIMEOUT_MS` 覆盖），确定性错误立即失败。资产源页面按 install 命令里是否含归档 URL 展示“将命中”或“无可缓存 URL”。确认命中看 Runner 日志 `asset_artifacts_ready`（`cache=oss`、`install_command_rewritten`）与 case trace 的 `diagnostics/asset-artifacts.json`。
 
 `RUNTIME_ARTIFACTS` 是可选的旧快照兜底与部署期预热清单，不是新资产源的前置条件：
 

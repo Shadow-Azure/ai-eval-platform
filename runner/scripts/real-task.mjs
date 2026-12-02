@@ -264,15 +264,33 @@ function resolveRuntimeImage(image, sources, { traceDir = null } = {}) {
  * gateway/callback host, object storage (the asset bundle presign), loopback,
  * the npm mirror used by the runtime adapter and the default registry an
  * admin-authored install command may use. Hosts are derived from the payload
- * URLs; the remaining entries are the documented defaults.
+ * URLs; the remaining entries are the documented defaults. The npm registry's
+ * tarball CDN is added from the configured registry by assetNpmNoProxyHosts().
  */
 const DEFAULT_NO_PROXY = [
   "localhost",
   "127.0.0.1",
   "::1",
   "registry.npmmirror.com",
+  "cdn.npmmirror.com",
   "registry.npmjs.org",
 ];
+
+// Issue #472: npm package metadata comes from the registry host, but npmmirror
+// answers a tarball request with a 302 to its CDN host. npm follows that
+// redirect as a new request, so listing only the registry leaves the tarball
+// download inside the GitHub-only proxy and it fails with E403. Keep the
+// registry/CDN pair together and derive it from the configured registry so a
+// future mirror switch cannot silently reintroduce the split.
+const ASSET_NPM_TARBALL_CDN_HOSTS = new Map([
+  ["registry.npmmirror.com", ["cdn.npmmirror.com"]],
+]);
+
+function assetNpmNoProxyHosts() {
+  const registryHost = hostnameOf(assetNpmRegistry());
+  if (!registryHost) return [];
+  return [registryHost, ...(ASSET_NPM_TARBALL_CDN_HOSTS.get(registryHost) ?? [])];
+}
 
 function normalizeEgressProxy(value) {
   if (typeof value !== "string") return null;
@@ -326,6 +344,7 @@ function hostnameOf(value) {
 
 function egressNoProxy(task, callbackBaseUrl) {
   const hosts = new Set(DEFAULT_NO_PROXY);
+  for (const host of assetNpmNoProxyHosts()) hosts.add(host);
   for (const candidate of [
     task?.model?.anthropic_base_url,
     task?.model?.openai_base_url,

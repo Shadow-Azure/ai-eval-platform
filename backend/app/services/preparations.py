@@ -378,35 +378,17 @@ def estimate_cost(
 def _snapshot_asset(asset: dict | None) -> dict | None:
     if not asset:
         return None
-    return {
-        "id": asset.get("id"),
-        # Freeze the full bundle descriptor: the runner builds its task
-        # payload from this JSON and needs snapshot_id/bundle_key to fetch it.
-        "snapshot_id": asset.get("snapshot_id") or asset.get("id"),
-        "source_id": asset.get("source_id"),
-        "requested_ref": asset.get("requested_ref"),
-        "resolved_commit": asset.get("resolved_commit"),
-        "tree_digest": asset.get("tree_digest"),
-        "bundle_key": asset.get("bundle_key"),
-        "bundle_digest": asset.get("bundle_digest"),
-        "bundle_size": asset.get("bundle_size"),
-        "file_count": asset.get("file_count"),
-        "asset_count": asset.get("asset_count"),
-        "runtime_key": asset.get("runtime_key"),
-        "runtime_prerequisites": asset.get("runtime_prerequisites") or {},
-        "load_test": asset.get("load_test") or {},
-        # M8-10: frozen install/init commands for the runner; never re-derived
-        # from the live source at launch time.
-        "runtime_setup": asset.get("runtime_setup") or {},
-        # M8-22: CLI-generated sources freeze a pinned source archive instead
-        # of relying on the load-test `.claude` snapshot.
-        "source_mode": bool(asset.get("source_mode")),
-        "repo_url": asset.get("repo_url"),
-        "source_archive_key": asset.get("source_archive_key"),
-        "source_archive_digest": asset.get("source_archive_digest"),
-        "source_archive_size": asset.get("source_archive_size"),
-        "assets": asset.get("assets") or [],
-    }
+    # Issue #472: the prepare path now receives the same frozen descriptor as
+    # the direct create path (asset_snapshot_json). Copy it whole instead of
+    # maintaining a second whitelist, which previously dropped
+    # runtime_artifacts/runtime_artifacts_error. The source is the database
+    # manifest, so it never carries a presigned URL.
+    frozen = dict(asset)
+    # Freeze the full bundle descriptor: the runner builds its task payload
+    # from this JSON and needs snapshot_id/bundle_key to fetch it. Older
+    # descriptors may only carry id.
+    frozen["snapshot_id"] = frozen.get("snapshot_id") or frozen.get("id")
+    return frozen
 
 
 def _live_identity(

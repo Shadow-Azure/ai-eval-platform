@@ -13,6 +13,7 @@ from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
 import pytest
+from app.config import get_settings
 from app.models import (
     AgentAssetSnapshot,
     AgentAssetSource,
@@ -27,7 +28,9 @@ from app.models import (
     Runner,
 )
 from app.seed import ensure_default_scope
+from app.services import agent_assets
 from fastapi.testclient import TestClient
+from object_stub import StubObjectStore
 from sqlalchemy.orm import Session
 
 
@@ -139,7 +142,13 @@ def seed_launch(
     }
 
 
-def seed_asset_snapshot(session: Session) -> AgentAssetSnapshot:
+def seed_asset_snapshot(
+    session: Session,
+    *,
+    runtime_artifacts: list[dict] | None = None,
+    runtime_artifacts_error: str | None = None,
+    runtime_setup: dict | None = None,
+) -> AgentAssetSnapshot:
     tenant, _workspace, project = ensure_default_scope(session)
     suffix = uuid4().hex[:8]
     source = AgentAssetSource(
@@ -183,6 +192,15 @@ def seed_asset_snapshot(session: Session) -> AgentAssetSnapshot:
                     "metadata": {},
                 }
             ],
+            # Issue #472: the template prepare path must freeze these two fields
+            # exactly like the direct create path does.
+            "runtime_artifacts": runtime_artifacts or [],
+            "runtime_artifacts_error": runtime_artifacts_error,
+            # A CLI-generated snapshot mirrors its prerequisites into the
+            # manifest and carries the passing load test that allowed launch.
+            "runtime_prerequisites": runtime_setup or {},
+            "load_test": {"status": "passed"} if runtime_setup else {},
+            "runtime_setup": runtime_setup or {},
         },
         created_by="tester",
     )
@@ -494,6 +512,104 @@ def test_create_from_preparation_freezes_asset_bundle_metadata(
     assert frozen["bundle_digest"] == snapshot.bundle_digest
     assert frozen["bundle_size"] == snapshot.bundle_size
     assert frozen["file_count"] == snapshot.file_count
+
+
+def test_prepare_freezes_runtime_artifacts_and_presigns_them_per_task(
+    client: TestClient, session: Session, configure_settings
+) -> None:
+    """Issue #472: the template prepare path keeps the frozen artifact set.
+
+    The asset snapshot resolves the CLI tarball into OSS, freezes the
+    descriptors on the manifest and the direct-create path already carried
+    them. The prepare path used a second whitelist and dropped them, so every
+    shard reported ``asset_artifacts_unconfigured``. This pins the full path:
+    prepare -> consume -> run.asset_snapshot_json -> task_asset_payload()
+    presigns the immutable key.
+    """
+
+    with StubObjectStore() as store:
+        configure_settings(
+            S3_ENDPOINT=store.endpoint,
+            S3_BUCKET="eval-artifacts",
+            S3_ACCESS_KEY="ak",
+            S3_SECRET_KEY="sk",
+            S3_ADDRESSING_STYLE="path",
+        )
+        ids = seed_launch(session)
+        digest = "3" * 64
+        artifact = {
+            "filename": "codespec-1.3.1.tgz",
+            "sha256": digest,
+            "key": f"runtime-artifacts/{digest}/codespec-1.3.1.tgz",
+            "upstream_url": "https://github.com/example/codespec-1.3.1.tgz",
+        }
+        snapshot = seed_asset_snapshot(
+            session,
+            runtime_artifacts=[artifact],
+            runtime_setup={
+                "install_command": (
+                    "npm install -g --prefix \"$HOME\" "
+                    "https://github.com/example/codespec-1.3.1.tgz"
+                ),
+                "init_command": "codespec init --tools claude",
+            },
+        )
+        prepared = client.post(
+            "/api/v1/evaluations/prepare",
+            json=prepare_body(ids, asset_snapshot_id=snapshot.id),
+        ).json()
+        assert prepared["ready"] is True, prepared
+        assert prepared["asset_snapshot"]["runtime_artifacts"] == [artifact]
+        assert prepared["asset_snapshot"]["runtime_artifacts_error"] is None
+
+        created = client.post(
+            "/api/v1/evaluations",
+            json={"preparation_id": prepared["preparation_id"], "name": "制品透传"},
+            headers={"Idempotency-Key": "idem-runtime-artifacts"},
+        )
+        assert created.status_code == 201, created.text
+        stored = session.get(EvalRun, created.json()["id"])
+        assert stored is not None
+        frozen = stored.asset_snapshot_json["runtime_artifacts"]
+        assert frozen == [artifact]
+        assert "url" not in frozen[0], "the frozen descriptor keeps the key, not a presigned URL"
+        assert stored.asset_snapshot_json["runtime_artifacts_error"] is None
+
+        payload = agent_assets.task_asset_payload(
+            stored.asset_snapshot_json, get_settings()
+        )
+        assert payload["runtime_artifacts"][0]["filename"] == "codespec-1.3.1.tgz"
+        assert payload["runtime_artifacts"][0]["url"].startswith(store.endpoint)
+
+
+def test_prepare_preserves_runtime_artifacts_error(
+    client: TestClient, session: Session
+) -> None:
+    """A frozen cache error must reach the runner instead of becoming null."""
+
+    ids = seed_launch(session)
+    snapshot = seed_asset_snapshot(
+        session,
+        runtime_artifacts=[],
+        runtime_artifacts_error="simulated mirror reset",
+    )
+    prepared = client.post(
+        "/api/v1/evaluations/prepare",
+        json=prepare_body(ids, asset_snapshot_id=snapshot.id),
+    ).json()
+    assert prepared["ready"] is True, prepared
+    assert prepared["asset_snapshot"]["runtime_artifacts_error"] == "simulated mirror reset"
+
+    created = client.post(
+        "/api/v1/evaluations",
+        json={"preparation_id": prepared["preparation_id"], "name": "制品错误透传"},
+        headers={"Idempotency-Key": "idem-runtime-artifacts-error"},
+    )
+    assert created.status_code == 201, created.text
+    stored = session.get(EvalRun, created.json()["id"])
+    assert stored is not None
+    assert stored.asset_snapshot_json["runtime_artifacts"] == []
+    assert stored.asset_snapshot_json["runtime_artifacts_error"] == "simulated mirror reset"
 
 
 def test_create_from_preparation_uses_frozen_subset_and_policy(
