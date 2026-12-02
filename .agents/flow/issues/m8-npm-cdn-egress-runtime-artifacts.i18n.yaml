@@ -1,5 +1,5 @@
 # 双语配对一致性记录（docs/i18n/README.md）：两侧在最后一次确认一致状态下的
 # git blob hash。两种语言同等权威；编辑任一侧后带上另一侧，然后重录：
 #   pnpm run record:i18n -- .agents/flow/issues/m8-npm-cdn-egress-runtime-artifacts.md
-m8-npm-cdn-egress-runtime-artifacts.md: b1fa67620165eabb55ce72ae4466aaa35930925a
-m8-npm-cdn-egress-runtime-artifacts.en.md: 233fc15f6114fde3b601b9e23b5bcc16ec9afa8a
+m8-npm-cdn-egress-runtime-artifacts.md: 0b248c733b0fbcfbd66070586930594106535225
+m8-npm-cdn-egress-runtime-artifacts.en.md: 2370dc2b34062f5f42fb029e33645b013e869f73
