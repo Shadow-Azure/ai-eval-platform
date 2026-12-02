@@ -1262,14 +1262,20 @@ def scan_repository(
     repo_url: str,
     requested_ref: str,
     scan_paths: list[str] | None = None,
+    commit: str | None = None,
 ) -> ScanResult:
-    """Resolve a Ref and discover assets without writing anything."""
+    """Resolve a Ref and discover assets without writing anything.
+
+    ``commit`` lets a caller that already resolved the ref (for the request
+    cache lookup, issue #467) avoid a second resolution API call.
+    """
 
     owner, repo = parse_repo_url(repo_url)
     ref = (requested_ref or "").strip()
     if not ref:
         raise AgentAssetError("ref_required", "Ref 不能为空", field="requested_ref")
-    commit = client.resolve_commit(owner, repo, ref)
+    resolved = (commit or "").strip() or client.resolve_commit(owner, repo, ref)
+    commit = resolved
     entries = client.tree(owner, repo, commit)
     blobs = {entry.path: entry for entry in entries if entry.entry_type == "blob"}
     paths = _normalize_paths(scan_paths)
@@ -1633,6 +1639,45 @@ def _selection_digest(
         # failure would be frozen forever and the runner would fall back.
         if runtime_artifact_cache_state:
             document["runtime_artifact_cache"] = runtime_artifact_cache_state
+    payload = json.dumps(
+        document,
+        ensure_ascii=False,
+        separators=(",", ":"),
+        sort_keys=True,
+    ).encode("utf-8")
+    return "sha256:" + hashlib.sha256(payload).hexdigest()
+
+
+def _request_digest(
+    source: AgentAssetSource,
+    *,
+    ref: str,
+    commit: str,
+    paths: list[str],
+    types: dict[str, str] | None,
+    runtime_key: str,
+) -> str:
+    """Cache key for the *requested* selection (issue #467).
+
+    The snapshot rows already dedupe by the resolved selection digest, but
+    that digest can only be computed after scanning the repository. This key is
+    computable from the request plus the resolved commit, so a repeated launch
+    of the same template can return the existing snapshot without another
+    tree/blob scan. Every source input that changes generated assets or the
+    selection is included; a source edit therefore misses the cache.
+    """
+
+    document: dict[str, Any] = {
+        "source_id": source.id,
+        "ref": ref,
+        "commit": commit,
+        "runtime": runtime_key,
+        "paths": sorted(paths or []),
+        "types": sorted((types or {}).items()),
+        "scan_paths": sorted(source.scan_paths_json or []),
+        "runtime_prerequisites": source.runtime_prerequisites_json or {},
+        "load_test": source.load_test_json or {},
+    }
     payload = json.dumps(
         document,
         ensure_ascii=False,
@@ -2051,11 +2096,45 @@ def resolve_assets(
         )
     try:
         owner, repo = parse_repo_url(source.repo_url)
+        # Issue #467: resolve the ref once, then try the request cache before
+        # the expensive tree/blob scan. A branch move produces a new commit and
+        # therefore a cache miss; a source edit changes the digest inputs.
+        commit = client.resolve_commit(owner, repo, ref)
+        request_digest = _request_digest(
+            source,
+            ref=ref,
+            commit=commit,
+            paths=paths,
+            types=types,
+            runtime_key=runtime_key,
+        )
+        cached = session.scalar(
+            select(AgentAssetSnapshot)
+            .where(
+                AgentAssetSnapshot.tenant_id == str(DEFAULT_TENANT_ID),
+                AgentAssetSnapshot.source_id == source.id,
+                AgentAssetSnapshot.request_digest == request_digest,
+            )
+            .order_by(AgentAssetSnapshot.created_at.desc())
+            .limit(1)
+        )
+        if cached is not None and not (cached.manifest_json or {}).get(
+            "runtime_artifacts_error"
+        ):
+            # A partial artifact snapshot is an intentional retry input (see
+            # the pending digest below); never freeze its missing files in the
+            # request cache. It is re-scanned and retried instead.
+            # Keep the source's "last scanned" view fresh without touching the
+            # snapshot itself or re-running the scan.
+            source.last_scanned_commit = commit
+            session.commit()
+            return cached, snapshot_assets(session, cached.id), False
         scan = scan_repository(
             client=client,
             repo_url=source.repo_url,
             requested_ref=ref,
             scan_paths=list(source.scan_paths_json or []),
+            commit=commit,
         )
         commit = scan.resolved_commit
         blobs = {entry.path: entry for entry in scan.tree_entries if entry.entry_type == "blob"}
@@ -2122,7 +2201,9 @@ def resolve_assets(
                     existing = legacy
         if existing is not None:
             # A repeated resolve is still a successful scan: keep the source
-            # view consistent even when no new bundle is written.
+            # view consistent even when no new bundle is written. Backfill the
+            # request cache key for rows created before this revision.
+            existing.request_digest = request_digest
             source.last_scanned_commit = commit
             source.status = _source_status(source, scan.assets)
             source.last_scan_json = _scan_payload(scan, ref)
@@ -2318,6 +2399,7 @@ def resolve_assets(
                 for asset in sorted(selected, key=lambda item: (item.asset_type, item.path))
             ],
             selection_digest=digest,
+            request_digest=request_digest,
             tree_digest=tree_digest,
             bundle_key=key,
             bundle_digest=bundle_digest,

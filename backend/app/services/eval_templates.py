@@ -23,6 +23,7 @@ leaking a foreign-key failure.
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any
 
@@ -1350,6 +1351,45 @@ def _replay_launch_meta(template: EvalTemplate, run: EvalRun) -> dict:
     }
 
 
+def validate_launch_request(
+    session: Session,
+    template_id: str,
+    *,
+    asset_override: dict | None = None,
+    service_token: ServiceToken | None = None,
+    settings: Settings | None = None,
+) -> EvalTemplate:
+    """Cheap gates shared by the synchronous and asynchronous launch paths.
+
+    Only checks that do not touch Git, OSS or the image queue belong here: a
+    missing/disabled template, exhausted service-token caps and an unreadable
+    self-evolution token must still answer before any launch row or background
+    work exists. Asset resolution and capacity/image checks stay in
+    :func:`launch_template` and run in the background for the async path.
+
+    ``asset_override`` is accepted so a future structural check has one home;
+    the override itself is still validated during resolution because it needs
+    the registered asset source.
+    """
+
+    template = get_template(session, template_id)
+    if service_token is not None:
+        token_service.enforce_launch_caps(session, service_token)
+    if not template.enabled:
+        raise TemplateDisabled("模板已停用，不能启动")
+    # A broken reporting target must fail before the 202, not after the user
+    # has already been told the launch was accepted.
+    _self_evolution_launch_payload(template)
+    return template
+
+
+def _notify_phase(callback: Callable[[str], None] | None, phase: str) -> None:
+    """Advance the async launch job, if this is a background launch."""
+
+    if callback is not None:
+        callback(phase)
+
+
 def launch_template(
     session: Session,
     template_id: str,
@@ -1360,6 +1400,8 @@ def launch_template(
     asset_override: dict | None = None,
     lineage: dict | None = None,
     service_token: ServiceToken | None = None,
+    phase_callback: Callable[[str], None] | None = None,
+    recheck_images: bool = False,
     settings: Settings | None = None,
     now: datetime | None = None,
 ) -> tuple[EvalRun, bool, dict]:
@@ -1419,6 +1461,7 @@ def launch_template(
     launch_asset: dict | None = None
     warnings: list[str] = []
     effective: dict = {}
+    _notify_phase(phase_callback, "resolving_assets")
     if asset_override is None:
         asset_snapshot_id = _resolve_template_assets(
             session, template, created_by=created_by, settings=settings
@@ -1432,6 +1475,7 @@ def launch_template(
             settings=settings,
         )
         warnings = _override_warnings(template)
+    _notify_phase(phase_callback, "checking_images")
     try:
         preparation = preparation_service.build_preparation(
             session,
@@ -1470,6 +1514,7 @@ def launch_template(
                 **({"fields": fields} if fields else {}),
             },
         )
+    _notify_phase(phase_callback, "creating_run")
     try:
         run, created = preparation_service.consume_preparation(
             session,
@@ -1477,6 +1522,10 @@ def launch_template(
             idempotency_key=key,
             created_by=created_by,
             name=name,
+            # ``build_preparation`` just HEAD-checked the same images. Reusing
+            # that ledger read removes the second readiness pass (issue #467:
+            # 10 images × 2 HEAD rounds used to be the dominant launch cost).
+            recheck_images=recheck_images,
             settings=settings,
             now=now,
         )

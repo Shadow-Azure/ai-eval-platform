@@ -45,6 +45,7 @@ import {
   type MetricDelta,
   type MetricResult,
 } from "../api/evaluations";
+import { fetchEvalTemplate, type EvalTemplate } from "../api/evalTemplates";
 import {
   EMPTY_CASE_COUNTS,
   fetchEvaluationCase,
@@ -65,6 +66,7 @@ import { Icon } from "../components/Icon";
 import { PageHeading } from "../components/PageHeading";
 import { QueryError } from "../components/QueryError";
 import { StatusCard } from "../components/StatusCard";
+import { TemplateLaunchModal } from "../components/TemplateLaunchModal";
 import { TokenComposition } from "../components/TokenComposition";
 import {
   EVENT_TYPE_LABELS,
@@ -500,6 +502,12 @@ export function EvalDetailPage() {
   const [compareOpen, setCompareOpen] = useState(false);
   const [baselineRunId, setBaselineRunId] = useState<string | null>(null);
   const [exporting, setExporting] = useState(false);
+  // #467: reuse the template launch progress modal from the run detail's
+  // "launched from template" banner.
+  const [relaunchTemplate, setRelaunchTemplate] = useState<EvalTemplate | null>(
+    null,
+  );
+  const [relaunchOpen, setRelaunchOpen] = useState(false);
 
   const updateParams = (patch: Record<string, string | null>) => {
     setSearchParams(
@@ -829,6 +837,17 @@ export function EvalDetailPage() {
   }
 
   const data = detail.data;
+  const openRelaunch = async () => {
+    const templateId = data?.template?.id;
+    if (!templateId) return;
+    try {
+      const template = await fetchEvalTemplate(templateId);
+      setRelaunchTemplate(template);
+      setRelaunchOpen(true);
+    } catch (error) {
+      message.error(error instanceof Error ? error.message : "无法加载评测模板");
+    }
+  };
   const resultState =
     terminal
       ? caseCounts.resolved === totalCases && totalCases > 0
@@ -904,6 +923,13 @@ export function EvalDetailPage() {
           </div>
           <Button size="small" onClick={() => navigate(`/evals/templates/${data.template?.id}`)}>
             查看模板
+          </Button>
+          <Button
+            size="small"
+            icon={<Icon name="play" size={12} />}
+            onClick={() => void openRelaunch()}
+          >
+            再次启动
           </Button>
         </div>
       ) : null}
@@ -1283,6 +1309,12 @@ export function EvalDetailPage() {
         onRetry={() => comparison.refetch()}
         baselineRunId={baselineRunId}
         onSelectBaseline={setBaselineRunId}
+      />
+
+      <TemplateLaunchModal
+        template={relaunchTemplate}
+        open={relaunchOpen}
+        onClose={() => setRelaunchOpen(false)}
       />
     </section>
   );

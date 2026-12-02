@@ -5,12 +5,24 @@ from __future__ import annotations
 import uuid
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, Response
+from fastapi import (
+    APIRouter,
+    BackgroundTasks,
+    Depends,
+    Header,
+    HTTPException,
+    Query,
+    Response,
+)
 from pydantic import BaseModel, Field
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from ..agent_timeout import MAX_AGENT_TIMEOUT_SECONDS, MIN_AGENT_TIMEOUT_SECONDS
 from ..db import get_session
+from ..defaults import DEFAULT_TENANT_ID
+from ..models import EvalLaunch
+from ..services import eval_launches as launch_service
 from ..services import eval_templates as template_service
 from ..services import identity
 from ..services import service_tokens as token_service
@@ -262,11 +274,37 @@ def delete_eval_template(
     return Response(status_code=204)
 
 
+def _prefers_async(prefer: str | None) -> bool:
+    """``Prefer: respond-async`` opts into the 202 + progress contract.
+
+    Old machine clients keep the synchronous contract (the response is still
+    202, but it contains the created run). The console opts in so a gateway
+    read timeout can never turn a successful launch into a bare 504.
+    """
+
+    return bool(prefer and "respond-async" in prefer.lower())
+
+
+def _database_url(session: Session) -> str:
+    """The URL a background task needs to open its own session."""
+
+    return session.get_bind().url.render_as_string(hide_password=False)
+
+
+def _launch_not_found() -> HTTPException:
+    return HTTPException(
+        status_code=404,
+        detail=error_detail("eval_launch_not_found", "启动任务不存在"),
+    )
+
+
 @router.post("/api/v1/eval-templates/{template_id}/launch", status_code=202)
 def launch_eval_template(
     template_id: str,
     payload: LaunchTemplateRequest,
+    background_tasks: BackgroundTasks,
     idempotency_header: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
+    prefer: Annotated[str | None, Header(alias="Prefer")] = None,
     session: Session = Depends(get_session),
     context: Actor = Depends(require_session_or_service("eval:launch")),
 ) -> dict:
@@ -283,6 +321,57 @@ def launch_eval_template(
         if payload.lineage is not None
         else None
     )
+    if _prefers_async(prefer):
+        # M10 (#467): only cheap gates run before the 202. Asset resolution,
+        # image readiness and run creation move to the background executor;
+        # the caller polls ``progress_url`` instead of holding the connection.
+        try:
+            launch, created = launch_service.accept_launch(
+                session,
+                template_id,
+                idempotency_key=key,
+                created_by=context.label,
+                name=(payload.name or "").strip() or None,
+                asset_override=asset_override,
+                lineage=lineage,
+                service_token=context.service_token,
+            )
+        except (
+            template_service.TemplateError,
+            token_service.ServiceTokenError,
+        ) as error:
+            raise _http_error(error) from error
+        if created:
+            background_tasks.add_task(
+                launch_service.execute_launch,
+                launch.id,
+                database_url=_database_url(session),
+            )
+        body = launch_service.launch_view(session, launch)
+        body["created"] = created
+        return body
+
+    # Backward-compatible synchronous path for clients that do not send
+    # ``Prefer: respond-async``. If the same key already belongs to an async
+    # launch, do not start a second run behind it.
+    existing_launch = launch_service.get_launch_by_key(
+        session, created_by=context.label, idempotency_key=key
+    )
+    if existing_launch is not None and existing_launch.phase not in (
+        "done",
+        "failed",
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail=error_detail(
+                "idempotency_in_progress",
+                "该幂等键的启动仍在后台执行，请查询启动进度",
+                details={
+                    "launch_id": existing_launch.id,
+                    "progress_url": f"/api/v1/eval-launches/{existing_launch.id}",
+                },
+            ),
+        )
     try:
         run, created, launch_meta = template_service.launch_template(
             session,
@@ -299,6 +388,13 @@ def launch_eval_template(
         token_service.ServiceTokenError,
     ) as error:
         raise _http_error(error) from error
+    if existing_launch is not None:
+        # The same key already had a terminal launch row (for example a
+        # previous async attempt failed). Keep the launch read model in sync
+        # with the run this synchronous retry has just created.
+        launch_service.finish_from_run(
+            session, existing_launch, run, launch_meta
+        )
     body = {
         "run_id": run.id,
         "template_id": template_id,
@@ -318,3 +414,47 @@ def launch_eval_template(
     if warnings:
         body["warnings"] = warnings
     return body
+
+
+@router.get("/api/v1/eval-launches/{launch_id}")
+def get_eval_launch(
+    launch_id: str,
+    session: Session = Depends(get_session),
+    _actor: Actor = Depends(require_session_or_service("eval:read")),
+) -> dict:
+    """M10 (#467): poll one asynchronous launch's phase and terminal result."""
+
+    launch = launch_service.get_launch(session, launch_id)
+    if launch is None:
+        raise _launch_not_found()
+    return launch_service.launch_view(session, launch)
+
+
+@router.get("/api/v1/eval-launches")
+def list_eval_launches(
+    template_id: str | None = Query(default=None, max_length=36),
+    active: bool = Query(default=False),
+    limit: int = Query(default=10, ge=1, le=50),
+    session: Session = Depends(get_session),
+    _actor: Actor = Depends(require_session_or_service("eval:read")),
+) -> dict:
+    """M10 (#467): resume the latest launch of a template after reopening."""
+
+    statement = select(EvalLaunch).where(
+        EvalLaunch.tenant_id == str(DEFAULT_TENANT_ID)
+    )
+    if template_id:
+        statement = statement.where(EvalLaunch.template_id == template_id)
+    if active:
+        statement = statement.where(
+            EvalLaunch.phase.not_in(("done", "failed"))
+        )
+    rows = list(
+        session.scalars(
+            statement.order_by(EvalLaunch.created_at.desc()).limit(limit)
+        )
+    )
+    return {
+        "items": [launch_service.launch_view(session, row) for row in rows],
+        "total": len(rows),
+    }

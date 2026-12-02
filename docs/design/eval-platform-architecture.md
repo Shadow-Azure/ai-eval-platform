@@ -184,7 +184,7 @@ Skill、Command 与 Subagent 统一归入可配置的 Agent 资产源。资产�
 
 模板的生命周期是创建、编辑、停用和删除；删除只从停用状态发起，删除模板不会级联删除已启动的评测与轨迹，运行记录保留模板标识与版本，模板名无法解析后来源处不再显示链接；删除接口为 `DELETE /api/v1/eval-templates/{template_id}`，需要管理员权限。停用或删除引用对象的模板不能启动，平台在创建运行前统一校验数据集版本、模型凭据、资源池与资产源是否仍可用。控制台一键启动不接受配置覆盖，保证“一键”语义与结果可复现，需要不同组合时复制模板再编辑或走自定义发起流程；机器触发（服务令牌）可在启动请求携带可选 `asset_override`（repo_url、ref、commit、asset_paths、asset_types），把一次评测钉在指定代码仓的指定候选 commit 上，字段整体替换、缺省继承模板，commit 为权威身份且平台必须断言解析出的 `resolved_commit` 与请求 commit 一致，不一致即 422 拒绝、绝不静默评测，`ref` 仅作展示审计。
 
-模板保存/更新时先校验确定性镜像依赖：执行与评分 digest 按「本次覆盖 → 数据集版本 → 平台默认」解析，三处皆空时返回 422，定位到 `execution.execution_image_digest` 与 `execution.scoring_image_digest`，提示补录 digest 或配置平台默认值。资产 Ref、容量与凭据仍在启动时检查。启动被 blocker 阻断时返回 `details.blockers`，界面逐条展示 code、message、字段与修复建议。
+模板保存/更新时先校验确定性镜像依赖：执行与评分 digest 按「本次覆盖 → 数据集版本 → 平台默认」解析，三处皆空时返回 422，定位到 `execution.execution_image_digest` 与 `execution.scoring_image_digest`，提示补录 digest 或配置平台默认值。资产 Ref、容量与凭据仍在启动时检查。启动被 blocker 阻断时返回 `details.blockers`，界面逐条展示 code、message、字段与修复建议。控制台启动走异步路径（`Prefer: respond-async`）：202 只做模板存在/启用、权限、幂等键、上报目标与快速准入校验；资产解析、镜像校验与 run 创建在后台按阶段推进，进度由 `GET /api/v1/eval-launches/{launch_id}` 返回，失败改为进度终态并携带错误码与 `retryable`。
 
 模板级自进化上报用 `self_evolution_enabled`（布尔，默认 false）、`self_evolution_base_url`（varchar 512）、`self_evolution_workspace_id`（varchar 64）与 `self_evolution_token_encrypted`（Fernet 密文）持久化。模板视图返回 `self_evolution: {enabled, base_url, workspace_id, has_token}`，从不回显令牌；创建与更新接受 `self_evolution: {enabled, base_url, workspace_id, token}`：启用时地址与工作区必填，创建或库中无密文时必须提供 `token`，更新省略 `token` 保留既有密文，显式停用清空全部字段。令牌加密落库，任何响应、日志与快照不出现明文或掩码；既有模板默认停用且无令牌。
 
@@ -194,21 +194,26 @@ Skill、Command 与 Subagent 统一归入可配置的 Agent 资产源。资产�
 
 模板的启动历史复用评测列表读接口，不新增专用执行接口：`GET /api/v1/evaluations` 接受可选 `template_id` 过滤，与 `status`、`limit`、`offset` 组合，按启动时间倒序返回 `items`、`total`、`limit` 与 `offset`；模板不存在时返回 404，模板历史未显式传 `limit` 时默认 10，并附带 `status_counts` 计数映射。模板列表每行的“历史”和模板详情页的“启动历史”都通过该过滤分页读取，默认每页 10 条并支持 10/20/50 切换，状态筛选沿用评测状态枚举并显示计数（0 也保留），条目复用评测摘要并链接到评测详情；模板详情内嵌的 `recent_runs` 仍只保留最近 5 条预览。该过滤只读，不改变执行链路。评测列表的摘要同时返回解析后的来源模板 `template`（id、模板名、版本与启用状态），列表行据此对模板启动的评测显示“来自模板 · 模板名”并链接到模板详情，自定义发起的评测不显示来源行。
 
-三个稳定接口见表 12。三个接口复用「控制台会话或服务令牌」鉴权：启动需要管理员权限或持 `eval:launch` 的服务令牌，状态与结果对已登录用户或持 `eval:read` 的服务令牌只读；服务令牌由管理员在 `/api/v1/service-tokens` 创建、列表与撤销，支持 scope、模板白名单与并发/预算上限，明文仅在创建响应返回一次，库内只存哈希，机器启动的 `created_by` 落 `svc:<名称>` 并进入既有审计与幂等约束。无有效凭据返回 401，scope 或白名单不足返回 403，达到并发或当日预算上限返回 429；上限是尽力而为的准入守卫，预算按该令牌已结算花费、UTC 自然日计算，令牌名在租户内唯一且撤销后不复用。
+三个稳定执行接口与一个启动进度读接口见表 12。三个执行接口复用「控制台会话或服务令牌」鉴权：启动需要管理员权限或持 `eval:launch` 的服务令牌，状态与结果对已登录用户或持 `eval:read` 的服务令牌只读；服务令牌由管理员在 `/api/v1/service-tokens` 创建、列表与撤销，支持 scope、模板白名单与并发/预算上限，明文仅在创建响应返回一次，库内只存哈希，机器启动的 `created_by` 落 `svc:<名称>` 并进入既有审计与幂等约束。无有效凭据返回 401，scope 或白名单不足返回 403，达到并发或当日预算上限返回 429；上限是尽力而为的准入守卫，预算按该令牌已结算花费、UTC 自然日计算，令牌名在租户内唯一且撤销后不复用。
 
-表 12 评测模板的三个执行接口
+表 12 评测模板的三个执行接口与启动进度读接口
 
 | 接口 | 方法与路径 | 请求 | 响应 |
 |---|---|---|---|
-| 触发启动 | POST /api/v1/eval-templates/{template_id}/launch | `Idempotency-Key` 或 body 中的 `idempotency_key`，可选 `name` | 202，`run_id`、`template_id`、`status`、`status_url`、`result_url`；重复键返回同一运行 |
+| 触发启动 | POST /api/v1/eval-templates/{template_id}/launch | `Idempotency-Key` 或 body 中的 `idempotency_key`，可选 `name`；控制台携带 `Prefer: respond-async` | 同步路径 202 返回 `run_id`、`template_id`、`status`、`status_url`、`result_url`；异步路径 202 返回 `launch_id`、`template_id`、`phase`、`progress_url`、`created`；重复键返回同一 launch 或 run |
+| 查询启动进度 | GET /api/v1/eval-launches/{launch_id} | 无 | `launch_id`、`phase`（accepted、resolving_assets、checking_images、creating_run、done、failed）、`phases` 状态与耗时、`terminal`、`error`（code、message、retryable、details）、`run_id`、`asset`、`warnings` |
 | 查询状态 | GET /api/v1/eval-runs/{run_id}/status | 无 | `run_id`、`template_id`、`status`、`terminal`、进度计数、起止时间与解决率 |
 | 查询结果 | GET /api/v1/eval-runs/{run_id}/results | 无 | `run_id`、`status`、`is_final`、指标项与 token 摘要；运行中返回部分快照 |
 
-启动接口先校验模板存在且启用、引用对象仍可用，再走既有的 prepare/create 流程；返回 404 表示模板或评测不存在，409 表示模板停用或幂等键冲突，422 表示引用对象失效或字段不可用，403 表示当前账号没有启动权限。状态接口在终态返回 `terminal=true`；结果接口在终态前返回 `is_final=false`，客户端据此决定是否继续轮询。任何冻结过资产快照的 run 都在 status 与 results 回显 `asset`（resolved_commit、asset_snapshot_id、requested_ref）；带覆盖的启动在 202 响应也回显 `asset`（另含 repo_url、requested_commit、bundle_digest）供调用方比对，新增 422 错误码 `candidate_commit_mismatch`、`asset_source_unresolved`、`asset_ref_unresolved`（`asset_selection_empty` 与 `asset_path_not_found` 复用既有码），任一命中即不创建评测。
+启动接口先校验模板存在且启用、引用对象仍可用，再走既有的 prepare/create 流程；返回 404 表示模板或评测不存在，409 表示模板停用或幂等键冲突，422 表示引用对象失效或字段不可用，403 表示当前账号没有启动权限。未携带 `Prefer: respond-async` 的调用方保持同步契约。控制台携带该首部时，202 只做幂等键、权限、模板存在/启用、上报目标与快速准入校验并创建 `eval_launch`；资产解析、镜像校验与 run 创建由后台执行器按阶段推进，引用失效、blocker、镜像未就绪等启动期失败在进度终态返回 code、message 与 `retryable`，不创建 run。同一幂等键重放返回同一 `launch_id`，run 创建后返回同一 run；202 响应丢失或连接中断后客户端按 `progress_url` 查询而不是盲目重发。进度接口在 `done` 时返回 `run_id`、`asset` 与 `warnings`，在 `failed` 时返回错误码与是否可重试；`GET /api/v1/eval-launches?template_id=&active=true` 用于关闭弹层后恢复。状态接口在终态返回 `terminal=true`；结果接口在终态前返回 `is_final=false`，客户端据此决定是否继续轮询。任何冻结过资产快照的 run 都在 status 与 results 回显 `asset`（resolved_commit、asset_snapshot_id、requested_ref）；同步路径的 202 与异步路径的 `done` 进度回显 `asset`（带覆盖时另含 repo_url、requested_commit、bundle_digest）供调用方比对，新增 422 错误码 `candidate_commit_mismatch`、`asset_source_unresolved`、`asset_ref_unresolved`（`asset_selection_empty` 与 `asset_path_not_found` 复用既有码），任一命中即不创建评测。
 
-模板启动不改变调度与执行链路：它只是在服务端把固定选择转换为一次普通的 prepare 与 create 调用，后续分片、Runner、评分、轨迹与结果聚合与自定义发起完全一致。因此模板不会绕过容量准入、预算、镜像预检或权限校验；失败发生在创建运行之前，不会留下半创建的任务。
+模板启动不改变调度与执行链路：它只是在服务端把固定选择转换为一次普通的 prepare 与 create 调用，后续分片、Runner、评分、轨迹与结果聚合与自定义发起完全一致。因此模板不会绕过容量准入、预算、镜像预检或权限校验。异步路径只把这段准备移出 HTTP 请求：执行器在 `creating_run` 之前失败不会创建 run，已提交的 run 由幂等键识别，不会留下半创建任务。启动阶段有总上限（默认 600 秒），每进入下一阶段前检查；后台任务随 API 进程重启丢失时，worker 在 1800 秒后把 launch 标为 `launch_worker_lost`（可重试），避免弹层永久等待。
 
-启动在创建运行前解密保存的令牌，把它与其他上报字段一并传入既有 prepare/create 链路，从模板启动的评测在终态按 M9 #266/#341 outbox 上报 bad case；启用但配置不完整或密文无法解密时，启动在创建运行前返回 422。带 `asset_override` 的机器触发沿用模板的上报语义，不自增开关也不做去重；自进化候选评测应使用未启用上报的模板，模板启用上报时带覆盖启动在响应 `warnings` 中提示一次。
+为消除重复工作，模板启动的 `consume_preparation` 复用 `build_preparation` 的镜像 readiness 结果（只读 ledger，不重复 HEAD）；资产解析按「资产源 + ref + resolved commit + 运行时 + 资产选择」计算请求摘要，命中已有完整快照时跳过 `scan_repository`。分支移动会产生新 commit，源配置变化会改变摘要输入，因此缓存不会返回过期内容。
+
+控制台确认启动后立即进入步骤弹层，按 `启动请求已受理 → 解析 Agent 资产 → 校验镜像与环境 → 创建评测并派发` 展示 spinner、已用时间、进度条与阶段状态，并明确提示“启动在后台继续执行，关闭窗口不会中断”。504 或断线不是终态：前端先用同一幂等键或 `active=true` 查询，再重放启动请求，不重复创建评测。完成态显示“评测已创建”与“查看评测”，失败态显示阶段、错误码与重试入口；同一套弹层由模板列表、快速启动与评测详情复用。
+
+启动在创建运行前解密保存的令牌，把它与其他上报字段一并传入既有 prepare/create 链路，从模板启动的评测在终态按 M9 #266/#341 outbox 上报 bad case；启用但配置不完整或密文无法解密时，同步启动在创建运行前返回 422，异步启动在快速受理阶段返回 422。带 `asset_override` 的机器触发沿用模板的上报语义，不自增开关也不做去重；自进化候选评测应使用未启用上报的模板，模板启用上报时带覆盖启动在响应 `warnings` 中提示一次。
 
 ## 6. 核心数据模型
 
@@ -225,9 +230,10 @@ Skill、Command 与 Subagent 统一归入可配置的 Agent 资产源。资产�
 | metric_definition | 按数据集的指标定义 | 指标名、计算方式、展示形态 |
 | agent_runtime | Agent 运行时适配器 | 名称、版本、命令模板、轨迹格式 |
 | agent_asset_source | Git 资产源 | 仓库、源码连接、默认 Ref、扫描路径、选择方式、资产类型 |
-| agent_asset_snapshot / agent_asset | 不可变资产快照与资产 | resolved commit、tree 摘要、OSS 地址、内容哈希 |
+| agent_asset_snapshot / agent_asset | 不可变资产快照与资产 | resolved commit、tree 摘要、OSS 地址、内容哈希、请求摘要缓存键 |
 | resource_pool / runner | 资源池登记 | 连接标识、供给模式、标签、状态、最近心跳 |
 | eval_template | 评测模板（可复用启动预设） | 固定字段与引用、执行策略、自进化上报配置与密文令牌、启用状态、版本、最近启动时间、创建人 |
+| eval_launch | 异步模板启动任务 | 模板与版本、幂等键、请求、阶段与耗时、错误码、可重试标记、运行标识 |
 | eval_run / eval_case_run | 评测与用例执行 | 状态机、指标快照、资产快照、模板标识与启动快照、会话标识、超时时间、资产覆盖与血缘（asset_override、evolution lineage） |
 | session / span | 归一化轨迹 | 父会话、span 类型、属性 JSONB、token 与成本 |
 | service_token | 机器触发身份 | 哈希令牌、scope、模板白名单、并发/预算上限、最近使用与撤销状态 |

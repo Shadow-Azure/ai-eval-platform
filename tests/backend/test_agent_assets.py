@@ -506,6 +506,33 @@ def test_resolve_is_idempotent_and_bundles_assets(
     assert seeded.query(AgentAssetSnapshot).count() == 1
 
 
+def test_repeated_resolve_skips_the_repository_scan(
+    client: TestClient,
+    seeded: Session,
+    fake_git: FakeRepo,
+    asset_store: StubObjectStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Issue #467: the request digest lets a repeat hit the frozen snapshot."""
+
+    source = create_source(client)
+    scan_source(client, source["id"])
+    calls: list[dict] = []
+    original = agent_assets.scan_repository
+
+    def spy(**kwargs):
+        calls.append(kwargs)
+        return original(**kwargs)
+
+    monkeypatch.setattr(agent_assets, "scan_repository", spy)
+    first = resolve(client, source["id"], ["skills/brainstorming"])
+    second = resolve(client, source["id"], ["skills/brainstorming"])
+    assert len(calls) == 1
+    assert second["created"] is False
+    assert second["snapshot"]["id"] == first["snapshot"]["id"]
+    assert seeded.query(AgentAssetSnapshot).count() == 1
+
+
 def test_directory_selection_expands_to_all_assets(
     client: TestClient, seeded: Session, fake_git: FakeRepo, asset_store: StubObjectStore
 ) -> None:

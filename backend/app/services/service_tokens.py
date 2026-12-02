@@ -32,7 +32,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from ..defaults import DEFAULT_TENANT_ID
-from ..models import SERVICE_TOKEN_SCOPES, EvalRun, ServiceToken
+from ..models import SERVICE_TOKEN_SCOPES, EvalLaunch, EvalRun, ServiceToken
 from ..money import MoneyError, money_str, money_value
 from .evaluations import TERMINAL_RUN_STATUSES
 
@@ -367,7 +367,7 @@ def enforce_launch_caps(
     tenant_id = str(DEFAULT_TENANT_ID)
 
     if token.max_concurrent_runs is not None:
-        active = int(
+        active_runs = int(
             session.scalar(
                 select(func.count())
                 .select_from(EvalRun)
@@ -379,6 +379,24 @@ def enforce_launch_caps(
             )
             or 0
         )
+        # Issue #467: an async launch is accepted before its run exists. Count
+        # in-flight launches that have not produced a run yet, otherwise a
+        # machine caller could open unlimited jobs during the background
+        # window. A launch that already owns a run is already counted above.
+        active_launches = int(
+            session.scalar(
+                select(func.count())
+                .select_from(EvalLaunch)
+                .where(
+                    EvalLaunch.tenant_id == tenant_id,
+                    EvalLaunch.created_by == actor,
+                    EvalLaunch.phase.not_in(("done", "failed")),
+                    EvalLaunch.run_id.is_(None),
+                )
+            )
+            or 0
+        )
+        active = active_runs + active_launches
         cap = int(token.max_concurrent_runs)
         if active >= cap:
             raise ServiceTokenLimit(
