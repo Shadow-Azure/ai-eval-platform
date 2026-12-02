@@ -583,6 +583,13 @@ function ModelConfigDrawer({
           <div className="small muted" style={{ marginBottom: 10 }}>
             qwen3.8-flash 等合并计数模型：max_tokens 同时限制回复与思维链；分开计数模型把思考预算单独处理，具体以服务商为准。
           </div>
+          {accounting === "combined" &&
+          maxOutput !== undefined &&
+          maxThinking === undefined ? (
+            <div className="small" style={{ color: "var(--warning)", marginBottom: 10 }}>
+              未填写思考预算时，Claude Code 会把思考预算设为最大输出 - 1，可能只剩 1 token 给回复；建议显式填写。
+            </div>
+          ) : null}
           <div className="field-row">
             <Form.Item
               name="max_output_tokens"

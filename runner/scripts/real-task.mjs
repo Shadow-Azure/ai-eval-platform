@@ -46,6 +46,7 @@ import { getDatasetAdapter, getRuntimeAdapter } from "../lib/adapters.mjs";
 import { composePrompt } from "../lib/prompt.mjs";
 import { startHeartbeatSidecar, stopHeartbeatSidecar } from "./heartbeat-agent.mjs";
 import { buildCaseTasks } from "../lib/task-payload.mjs";
+import { modelBudgetEnv } from "../lib/model-budget.mjs";
 import { imageCandidates, sourceLabel } from "../lib/image-sources.mjs";
 import { loadImageTarballWithRefresh } from "../lib/image-tarball.mjs";
 import { runCommand } from "../lib/run-command.mjs";
@@ -62,20 +63,6 @@ import {
 // colliding with heartbeat 2/3 on any run longer than one beat.
 const TERMINAL_SEQUENCE = 1_000_000;
 const TERMINAL_FAILURE_SEQUENCE = TERMINAL_SEQUENCE + 1;
-
-/** Issue #475: map the frozen task budget to the in-container smoke env. */
-function modelBudgetEnv(model) {
-  const env = {};
-  const output = Number(model?.max_output_tokens);
-  const thinking = Number(model?.max_thinking_tokens);
-  if (Number.isInteger(output) && output > 0) {
-    env.CLAUDE_MAX_OUTPUT_TOKENS = String(output);
-  }
-  if (Number.isInteger(thinking) && thinking > 0) {
-    env.CLAUDE_MAX_THINKING_TOKENS = String(thinking);
-  }
-  return env;
-}
 
 function parseArgs(argv) {
   const args = { dispatch: null, stateDir: ".runner-state", objectRoot: ".runner-objects", token: null, caseRunId: null };
