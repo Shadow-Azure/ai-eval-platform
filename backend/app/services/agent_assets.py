@@ -2520,6 +2520,14 @@ def asset_snapshot_json(snapshot: AgentAssetSnapshot, assets: list[AgentAsset]) 
         # M8-10: the runner executes this before starting the task, so it must
         # travel with the frozen snapshot rather than the live source row.
         "runtime_setup": runtime_setup_view(snapshot.manifest_json),
+        # Issue #468: the descriptors are frozen with the snapshot at resolve
+        # time. task_asset_payload() presigns these immutable keys per task,
+        # so the runner no longer falls back to the global RUNTIME_ARTIFACTS
+        # (empty on production) and reports asset_artifacts_unconfigured.
+        "runtime_artifacts": (snapshot.manifest_json or {}).get("runtime_artifacts") or [],
+        "runtime_artifacts_error": (snapshot.manifest_json or {}).get(
+            "runtime_artifacts_error"
+        ),
         # M8-22: CLI-generated sources carry the pinned source archive instead
         # of executing the frozen `.claude` files. Older snapshots omit these
         # fields and keep the m8-11 frozen-injection behaviour.
