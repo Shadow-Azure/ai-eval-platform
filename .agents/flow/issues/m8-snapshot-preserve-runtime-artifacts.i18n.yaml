@@ -1,5 +1,5 @@
 # 双语配对一致性记录（docs/i18n/README.md）：两侧在最后一次确认一致状态下的
 # git blob hash。两种语言同等权威；编辑任一侧后带上另一侧，然后重录：
 #   pnpm run record:i18n -- .agents/flow/issues/m8-snapshot-preserve-runtime-artifacts.md
-m8-snapshot-preserve-runtime-artifacts.md: 31c8d633749728b1acdb5aa788988c32db5e7c57
-m8-snapshot-preserve-runtime-artifacts.en.md: 4370cd01bd62d95e68b1bfd8a3f9386e9fadc630
+m8-snapshot-preserve-runtime-artifacts.md: 670f7d938945d0df9a89c4696ff1840bae0ebf0c
+m8-snapshot-preserve-runtime-artifacts.en.md: 173d0414029bd891885de379947cbb6ce5879eca

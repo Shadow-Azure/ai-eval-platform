@@ -6,7 +6,7 @@
 kind: issue
 milestone: m8
 priority: P2
-status: in-progress
+status: done
 scope:
   - .agents/flow/issues/m8-snapshot-preserve-runtime-artifacts.*
   - backend/app/services/agent_assets.py
