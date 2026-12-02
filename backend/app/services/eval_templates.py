@@ -49,6 +49,7 @@ from ..models import (
 )
 from ..money import money_str
 from . import agent_assets as asset_service
+from . import dataset_image_artifacts as artifact_service
 from . import evaluations as evaluation_service
 from . import preparations as preparation_service
 from . import service_tokens as token_service
@@ -203,6 +204,59 @@ def _require_version(session: Session, dataset_version_id: str) -> DatasetVersio
     if version.status != "active" or version.case_count <= 0:
         raise TemplateInvalid("数据集版本不可用", field="dataset_version_id")
     return version
+
+
+def template_image_refs(
+    session: Session,
+    template: EvalTemplate,
+    settings: Settings | None = None,
+) -> list[str]:
+    """Resolve the template's selected cases to runtime image references.
+
+    Issue #478: the launch modal reuses the wizard's image preflight, so it
+    needs the same case→image resolution without building a preparation. The
+    dataset version is re-validated (tenant/active) on every read because a
+    saved template is a plain reference, and an invalid selection maps to the
+    template envelope so the console can point at the offending field.
+    """
+
+    settings = settings or get_settings()
+    version = _require_version(session, template.dataset_version_id)
+    try:
+        case_keys = preparation_service.resolve_case_keys(
+            session,
+            version,
+            template.case_selection_json or {"mode": "all"},
+            settings,
+        )
+    except preparation_service.PreparationError as error:
+        field = getattr(error, "field", None) or "case_selection"
+        raise TemplateInvalid(str(error), field=field) from error
+    return artifact_service.resolve_preparation_images(
+        session, version, case_keys, settings
+    )
+
+
+def template_image_readiness(
+    session: Session,
+    template: EvalTemplate,
+    settings: Settings | None = None,
+    *,
+    recheck: bool = False,
+    enqueue: bool = False,
+) -> dict:
+    """Readiness report for the template's selected case images (issue #478).
+
+    Read-only by default: no preparation snapshot or run is created. ``recheck``
+    HEADs the tarballs and ``enqueue`` warms the missing ones through the same
+    artifact ledger the wizard and launch gate use.
+    """
+
+    settings = settings or get_settings()
+    refs = template_image_refs(session, template, settings)
+    return artifact_service.readiness(
+        session, refs, settings, recheck=recheck, enqueue=enqueue
+    )
 
 
 def _require_model(session: Session, model_config_id: str) -> ModelConfig:

@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import json
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from decimal import Decimal
 from uuid import uuid4
 
@@ -22,7 +23,9 @@ from app.models import (
     Credential,
     Dataset,
     DatasetCase,
+    DatasetImageArtifact,
     DatasetVersion,
+    EvalPreparation,
     EvalRun,
     EvalTemplate,
     ModelConfig,
@@ -38,7 +41,7 @@ from app.services.image_prep_health import record_image_prep_heartbeat
 from conftest import TEST_ADMIN_EMAIL, TEST_ADMIN_PASSWORD
 from fastapi.testclient import TestClient
 from object_stub import StubObjectStore
-from sqlalchemy import func, select, text
+from sqlalchemy import delete, func, select, text
 from sqlalchemy.orm import Session
 
 SELF_EVOLUTION_TOKEN = "whk_" + "a1B2c3D4e5" * 3
@@ -192,6 +195,55 @@ def create_template(client: TestClient, ids: dict, **overrides) -> dict:
     response = client.post("/api/v1/eval-templates", json=template_body(ids, **overrides))
     assert response.status_code == 201, response.text
     return response.json()["template"]
+
+
+# Issue #478: a SWE-bench instance id derives one deterministic image per case.
+SWEBENCH_IMAGE = "swebench/sweb.eval.x86_64.django_1776_django-10000:latest"
+
+
+def swebench_case_keys(session: Session, version: DatasetVersion) -> list[str]:
+    """Rename fixture cases to instance ids so image derivation is deterministic."""
+
+    cases = list(
+        session.scalars(
+            select(DatasetCase)
+            .where(DatasetCase.dataset_version_id == version.id)
+            .order_by(DatasetCase.ordinal)
+        )
+    )
+    keys: list[str] = []
+    for index, case in enumerate(cases):
+        case.case_key = f"django__django-{10000 + index}"
+        keys.append(case.case_key)
+    session.commit()
+    return keys
+
+
+def login_viewer(client: TestClient, session: Session, ids: dict) -> None:
+    identity.upsert_member(
+        session,
+        email="viewer@test.local",
+        password="test-viewer-password",
+        tenant=ids["tenant"],
+        workspace=ids["workspace"],
+        role=identity.ROLE_VIEWER,
+    )
+    session.commit()
+    client.cookies.clear()
+    login = client.post(
+        "/api/v1/auth/login",
+        json={"email": "viewer@test.local", "password": "test-viewer-password"},
+    )
+    assert login.status_code == 200, login.text
+
+
+def image_artifact(session: Session, image: str) -> DatasetImageArtifact:
+    session.expire_all()
+    row = session.scalar(
+        select(DatasetImageArtifact).where(DatasetImageArtifact.image_ref == image)
+    )
+    assert row is not None
+    return row
 
 
 def test_create_and_get_template_freezes_selection(
@@ -732,6 +784,170 @@ def test_launch_maps_missing_image_tarball_to_conflict(
     error = response.json()["detail"]["error"]
     assert error["code"] == "image_not_ready"
     assert error["details"]["counts"]["ready"] == 0
+
+
+def test_template_images_follow_the_selected_cases_without_creating_a_run(
+    client: TestClient, session: Session
+) -> None:
+    """Issue #478: readiness resolves only the template's selected case images."""
+
+    ids = seed_launch(session, case_count=3)
+    swebench_case_keys(session, ids["version"])
+    record_image_prep_heartbeat(session)
+    template = create_template(
+        client, ids, case_selection={"mode": "count", "count": 1}
+    )
+
+    response = client.get(f"/api/v1/eval-templates/{template['id']}/images")
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["total"] == 1
+    assert body["ready"] is False
+    assert body["missing_count"] == 1
+    assert body["worker"]["online"] is True
+    assert [item["image"] for item in body["images"]] == [SWEBENCH_IMAGE]
+    assert body["images"][0]["status"] == "missing"
+    # The read-only preflight never creates a preparation snapshot or run.
+    assert session.scalar(select(func.count()).select_from(EvalPreparation)) == 0
+    assert session.scalar(select(func.count()).select_from(EvalRun)) == 0
+
+
+def test_template_images_get_allows_viewer_but_actions_are_admin_only(
+    client: TestClient, session: Session
+) -> None:
+    ids = seed_launch(session)
+    swebench_case_keys(session, ids["version"])
+    template = create_template(client, ids)
+    login_viewer(client, session, ids)
+
+    readable = client.get(f"/api/v1/eval-templates/{template['id']}/images")
+    assert readable.status_code == 200, readable.text
+
+    warmup = client.post(f"/api/v1/eval-templates/{template['id']}/images/warmup")
+    assert warmup.status_code == 403, warmup.text
+    assert warmup.json()["detail"]["error"]["code"] == "forbidden"
+
+    retried = client.post(
+        f"/api/v1/eval-templates/{template['id']}/images/retry",
+        json={"images": [SWEBENCH_IMAGE]},
+    )
+    assert retried.status_code == 403, retried.text
+    assert retried.json()["detail"]["error"]["code"] == "forbidden"
+
+
+def test_template_image_warmup_enqueues_missing_rows_without_a_run(
+    client: TestClient, session: Session
+) -> None:
+    ids = seed_launch(session, case_count=2)
+    swebench_case_keys(session, ids["version"])
+    record_image_prep_heartbeat(session)
+    template = create_template(client, ids)
+
+    response = client.post(
+        f"/api/v1/eval-templates/{template['id']}/images/warmup"
+    )
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["total"] == 2
+    assert body["ready"] is False
+    assert body["enqueued_count"] == 2
+    assert body["preparing_count"] == 2
+    assert body["queued_count"] == 2
+    assert body["worker"]["online"] is True
+    assert {item["status"] for item in body["images"]} == {"preparing"}
+    assert image_artifact(session, SWEBENCH_IMAGE).status == "preparing"
+    assert session.scalar(select(func.count()).select_from(EvalPreparation)) == 0
+    assert session.scalar(select(func.count()).select_from(EvalRun)) == 0
+
+    # Warming a queued template again is idempotent: it refreshes the due time
+    # but never enqueues a second copy or creates a launch.
+    again = client.post(f"/api/v1/eval-templates/{template['id']}/images/warmup")
+    assert again.status_code == 200, again.text
+    assert again.json()["enqueued_count"] == 0
+    assert again.json()["preparing_count"] == 2
+    assert session.scalar(select(func.count()).select_from(EvalRun)) == 0
+
+
+def test_template_image_retry_resets_a_failed_row(
+    client: TestClient, session: Session
+) -> None:
+    ids = seed_launch(session, case_count=1)
+    swebench_case_keys(session, ids["version"])
+    record_image_prep_heartbeat(session)
+    template = create_template(client, ids)
+    warmed = client.post(f"/api/v1/eval-templates/{template['id']}/images/warmup")
+    assert warmed.status_code == 200, warmed.text
+
+    row = image_artifact(session, SWEBENCH_IMAGE)
+    row.status = "failed"
+    row.attempts = 3
+    row.error = "pull timeout"
+    row.claimed_at = datetime.now(UTC)
+    row.lease_owner = "host:1"
+    row.next_attempt_at = None
+    session.commit()
+
+    retried = client.post(
+        f"/api/v1/eval-templates/{template['id']}/images/retry",
+        json={"images": [SWEBENCH_IMAGE]},
+    )
+
+    assert retried.status_code == 200, retried.text
+    body = retried.json()
+    assert body["preparing_count"] == 1
+    assert body["queued_count"] == 1
+    assert body["failed_count"] == 0
+    reset = image_artifact(session, SWEBENCH_IMAGE)
+    assert reset.status == "preparing"
+    assert reset.attempts == 0
+    assert reset.error is None
+    assert reset.claimed_at is None
+    assert reset.lease_owner is None
+    assert reset.next_attempt_at is not None
+    assert session.scalar(select(func.count()).select_from(EvalPreparation)) == 0
+    assert session.scalar(select(func.count()).select_from(EvalRun)) == 0
+
+
+def test_template_image_routes_return_404_for_an_unknown_template(
+    client: TestClient,
+) -> None:
+    for method, path, payload in (
+        ("GET", "/api/v1/eval-templates/does-not-exist/images", None),
+        ("POST", "/api/v1/eval-templates/does-not-exist/images/warmup", None),
+        ("POST", "/api/v1/eval-templates/does-not-exist/images/retry", {}),
+    ):
+        response = client.request(method, path, json=payload)
+        assert response.status_code == 404, (method, path, response.text)
+        assert response.json()["detail"]["error"]["code"] == "template_not_found"
+
+
+def test_template_images_reject_a_stale_dataset_version(
+    client: TestClient, session: Session
+) -> None:
+    ids = seed_launch(session)
+    template = create_template(client, ids)
+    version = ids["version"]
+
+    version.status = "archived"
+    session.commit()
+    inactive = client.get(f"/api/v1/eval-templates/{template['id']}/images")
+    assert inactive.status_code == 422, inactive.text
+    error = inactive.json()["detail"]["error"]
+    assert error["code"] == "template_invalid"
+    assert error["details"]["fields"]["dataset_version_id"] == "invalid"
+
+    # The same template must answer 422 (not 500) once the version row is
+    # physically gone, e.g. a dataset rollback after the template was saved.
+    session.execute(
+        delete(DatasetCase).where(DatasetCase.dataset_version_id == version.id)
+    )
+    session.delete(version)
+    session.commit()
+    missing = client.get(f"/api/v1/eval-templates/{template['id']}/images")
+    assert missing.status_code == 422, missing.text
+    assert missing.json()["detail"]["error"]["details"]["fields"]["dataset_version_id"] == "invalid"
 
 
 def test_launch_requires_admin(client: TestClient, session: Session) -> None:
@@ -1531,6 +1747,9 @@ def test_routes_that_dropped_router_dependencies_require_auth(
     protected = [
         ("GET", "/api/v1/eval-templates"),
         ("GET", f"/api/v1/eval-templates/{template['id']}"),
+        ("GET", f"/api/v1/eval-templates/{template['id']}/images"),
+        ("POST", f"/api/v1/eval-templates/{template['id']}/images/warmup"),
+        ("POST", f"/api/v1/eval-templates/{template['id']}/images/retry"),
         ("PATCH", f"/api/v1/eval-templates/{template['id']}"),
         ("DELETE", f"/api/v1/eval-templates/{template['id']}"),
         ("POST", f"/api/v1/eval-templates/{template['id']}/launch"),

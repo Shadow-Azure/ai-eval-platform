@@ -1,0 +1,5 @@
+# 双语配对一致性记录（docs/i18n/README.md）：两侧在最后一次确认一致状态下的
+# git blob hash。两种语言同等权威；编辑任一侧后带上另一侧，然后重录：
+#   pnpm run record:i18n -- .agents/flow/issues/m8-template-launch-image-wait.md
+m8-template-launch-image-wait.md: e56dc038ef5fa5adbd7817a0c19bfeb4187ae1c2
+m8-template-launch-image-wait.en.md: 8475b03f278ad19b590e01abd9449c90f9886ef3

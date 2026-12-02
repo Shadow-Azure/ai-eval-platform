@@ -530,22 +530,23 @@ def ensure_preparation_images(
     return readiness(session, refs, settings, recheck=recheck, enqueue=enqueue)
 
 
-def retry_preparation_images(
+def retry_images(
     session: Session,
-    preparation: EvalPreparation,
+    refs: list[str],
     settings: Settings | None = None,
     images=None,
 ) -> dict:
     """Requeue failed/missing rows for another prepare attempt.
 
     ``images`` narrows the retry to the caller's selection; omitted means every
-    non-ready image frozen on the preparation. Attempts and the last error are
-    reset so the worker starts a fresh cycle, but local cleanup stays owned by
-    the worker (a retry never bypasses it).
+    non-ready reference. Attempts and the last error are reset so the worker
+    starts a fresh cycle, but local cleanup stays owned by the worker (a retry
+    never bypasses it). Shared by the preparation-level and template-level
+    (issue #478) retry entries.
     """
 
     settings = settings or get_settings()
-    refs = snapshot_image_refs(preparation) or []
+    refs = _normalized_images(refs)
     wanted = set(_normalized_images(images)) if images is not None else None
     selected = [image for image in refs if wanted is None or image in wanted]
     now = _now()
@@ -569,6 +570,18 @@ def retry_preparation_images(
             row.lease_owner = None
         session.flush()
     return readiness(session, refs, settings, recheck=False, enqueue=False)
+
+
+def retry_preparation_images(
+    session: Session,
+    preparation: EvalPreparation,
+    settings: Settings | None = None,
+    images=None,
+) -> dict:
+    """Requeue failed/missing rows frozen on a preparation snapshot."""
+
+    refs = snapshot_image_refs(preparation) or []
+    return retry_images(session, refs, settings, images=images)
 
 
 def requeue_due_failed_artifacts(

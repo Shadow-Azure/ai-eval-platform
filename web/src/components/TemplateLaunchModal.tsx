@@ -11,12 +11,21 @@ import type {
 import {
   fetchActiveEvalLaunches,
   fetchEvalLaunch,
+  fetchTemplateImageReadiness,
   launchEvalTemplate,
+  retryTemplateImages,
+  warmupTemplateImages,
 } from "../api/evalTemplates";
-import type { PreflightIssue } from "../api/evaluations";
+import type { ImageReadiness, PreflightIssue } from "../api/evaluations";
+import { parseImageReadiness } from "../api/evaluations";
 import { ApiError } from "../api/types";
 import { useAuth } from "../app/auth";
 import { Icon } from "./Icon";
+import {
+  RuntimeImagePrepCard,
+  IMAGE_PREP_POLL_MS,
+  type ImagePrepAction,
+} from "./RuntimeImagePrepCard";
 import {
   TemplateBlockerList,
   caseSelectionLabel,
@@ -29,6 +38,7 @@ import {
   selfEvolutionTokenLabel,
   templatePreflightBlockers,
 } from "./TemplateBits";
+import { shouldPollImageReadiness } from "../utils/imageReadiness";
 
 interface TemplateLaunchModalProps {
   template: EvalTemplate | null;
@@ -36,7 +46,7 @@ interface TemplateLaunchModalProps {
   onClose: () => void;
 }
 
-type LaunchMode = "confirm" | "progress" | "done" | "failed";
+type LaunchMode = "confirm" | "waiting_images" | "progress" | "done" | "failed";
 
 interface LaunchErrorInfo {
   code: string;
@@ -112,6 +122,17 @@ function newIdempotencyKey(): string {
     return crypto.randomUUID();
   }
   return `launch-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+}
+
+function errorText(error: unknown, fallback: string): string {
+  return error instanceof Error && error.message ? error.message : fallback;
+}
+
+/** #478: the async launch job names the current snapshot in its error details. */
+function readinessFromDetails(
+  details: Record<string, unknown> | null | undefined,
+): ImageReadiness | null {
+  return parseImageReadiness(details?.image_readiness);
 }
 
 function storedLaunchKey(templateId: string): string {
@@ -260,6 +281,20 @@ export function TemplateLaunchModal({
   const [startedAt, setStartedAt] = useState<number>(Date.now());
   const [clock, setClock] = useState<number>(Date.now());
   const pollErrorsRef = useRef(0);
+  // #478: template image readiness for the confirm summary and the waiting
+  // state. The idempotency key stays in ``launchKeyRef`` so the automatic
+  // continuation reuses the intent that opened the wait.
+  const [readiness, setReadiness] = useState<ImageReadiness | null>(null);
+  const [readinessLoading, setReadinessLoading] = useState(false);
+  const [readinessError, setReadinessError] = useState<string | null>(null);
+  const [imageBusy, setImageBusy] = useState<ImagePrepAction | null>(null);
+  const [imagePollNonce, setImagePollNonce] = useState(0);
+  const waitingSessionRef = useRef(0);
+  const autoLaunchSessionRef = useRef<number | null>(null);
+  const imageActionTokenRef = useRef(0);
+  // At most two automatic returns from an ``image_not_ready`` launch failure,
+  // so a persistently broken image cannot spin the modal forever.
+  const imageNotReadyRetriesRef = useRef(0);
 
   const invalidate = () => {
     void queryClient.invalidateQueries({ queryKey: ["eval-templates"] });
@@ -270,6 +305,48 @@ export function TemplateLaunchModal({
     if (templateId) clearStoredLaunch(templateId);
     launchKeyRef.current = null;
   };
+
+  /**
+   * #478: pause the launch in the modal. The first pass warms the template's
+   * images exactly once; polling and ``onEnsure``/``onRetry`` keep the backend
+   * moving. When the snapshot turns ready, the auto-continue effect below
+   * reuses ``launchKeyRef`` to create the evaluation exactly once.
+   */
+  function enterWaitingImages(targetId: string, initial: ImageReadiness | null): void {
+    waitingSessionRef.current += 1;
+    const session = waitingSessionRef.current;
+    autoLaunchSessionRef.current = null;
+    imageActionTokenRef.current += 1;
+    setMode("waiting_images");
+    setProgress(null);
+    setLaunchId(null);
+    setError(null);
+    setRecovering(false);
+    setReadiness(initial);
+    setReadinessError(null);
+    setImageBusy(null);
+    setStartedAt(Date.now());
+    setClock(Date.now());
+    setImagePollNonce((value) => value + 1);
+    if (initial?.ready) return;
+    const token = ++imageActionTokenRef.current;
+    setImageBusy("ensure");
+    void warmupTemplateImages(targetId)
+      .then((next) => {
+        if (waitingSessionRef.current !== session || imageActionTokenRef.current !== token) return;
+        setReadiness(next);
+        setReadinessError(null);
+      })
+      .catch((error) => {
+        if (waitingSessionRef.current !== session || imageActionTokenRef.current !== token) return;
+        setReadinessError(errorText(error, "镜像预热失败，请重试或检查 image-prep 服务"));
+      })
+      .finally(() => {
+        if (waitingSessionRef.current !== session || imageActionTokenRef.current !== token) return;
+        setImageBusy(null);
+        setImagePollNonce((value) => value + 1);
+      });
+  }
 
   const applyProgress = (next: EvalLaunchProgress) => {
     setProgress(next);
@@ -282,6 +359,25 @@ export function TemplateLaunchModal({
       return true;
     }
     if (next.phase === "failed") {
+      // #478: the launch job can lose the readiness race after the modal's
+      // pre-check. Fall back to the in-modal wait instead of a terminal error;
+      // the failed intent is replaced by a fresh key so a replay cannot return
+      // the same failed launch.
+      const failure = next.error;
+      const retryReadiness =
+        failure?.code === "image_not_ready"
+          ? readinessFromDetails(failure.details)
+          : null;
+      if (retryReadiness && imageNotReadyRetriesRef.current < 2) {
+        imageNotReadyRetriesRef.current += 1;
+        clearIntent(next.template_id);
+        launchKeyRef.current = {
+          templateId: next.template_id,
+          key: newIdempotencyKey(),
+        };
+        enterWaitingImages(next.template_id, retryReadiness);
+        return false;
+      }
       setMode("failed");
       setError(errorFromProgress(next));
       setRecovering(false);
@@ -306,6 +402,10 @@ export function TemplateLaunchModal({
       setWarnings([]);
       setLaunchFailed(false);
       launchKeyRef.current = null;
+      waitingSessionRef.current += 1;
+      setReadiness(null);
+      setReadinessError(null);
+      setImageBusy(null);
     }
     activeTemplateIdRef.current = template.id;
   }, [template?.id]);
@@ -349,7 +449,10 @@ export function TemplateLaunchModal({
         key: stored?.key ?? "",
       });
       const terminal = applyProgress(next);
-      if (!terminal) setMode("progress");
+      // ``applyProgress`` can switch to waiting_images when a resumed launch
+      // failed with image_not_ready. Do not overwrite that state with progress:
+      // the waiting state owns the next launch and its progress id.
+      if (!terminal && next.phase !== "failed") setMode("progress");
     };
     void resume().catch((resumeError) => {
       if (!cancelled && !isAbortError(resumeError)) {
@@ -365,10 +468,61 @@ export function TemplateLaunchModal({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, template?.id, template?.version, template?.preflight?.status]);
 
-  // Local elapsed clock; the progress payload refreshes the authoritative
-  // elapsed time, but the seconds counter should move between polls.
+  // #478: show the template-level image summary on the confirmation step.
+  // Readiness never blocks confirmation; a failed/absent snapshot just makes
+  // the confirm action start in the waiting state, which re-checks and warms up.
   useEffect(() => {
-    if (mode !== "progress" || !open) return;
+    if (!open || !template) return;
+    let cancelled = false;
+    const controller = new AbortController();
+    setReadiness(null);
+    setReadinessError(null);
+    setReadinessLoading(true);
+    void fetchTemplateImageReadiness(template.id, { signal: controller.signal })
+      .then((next) => {
+        if (cancelled) return;
+        setReadiness(next);
+        setReadinessError(null);
+      })
+      .catch((error) => {
+        if (cancelled || isAbortError(error)) return;
+        setReadinessError(errorText(error, "读取镜像就绪状态失败"));
+      })
+      .finally(() => {
+        if (!cancelled) setReadinessLoading(false);
+      });
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+    // Re-read on open and whenever the target template/version changes.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, template?.id, template?.version]);
+
+  // If the host closes the modal without going through ``closeModal`` (for
+  // example by toggling ``open`` itself), leave the waiting state as well:
+  // reopening must refetch readiness and ask for confirmation instead of
+  // silently continuing the previous wait.
+  useEffect(() => {
+    if (open) return;
+    waitingSessionRef.current += 1;
+    imageActionTokenRef.current += 1;
+    setImageBusy(null);
+    if (mode === "waiting_images") {
+      setMode("confirm");
+      setReadiness(null);
+      setReadinessError(null);
+      setProgress(null);
+      setLaunchId(null);
+      setError(null);
+    }
+  }, [open, mode]);
+
+  // Local elapsed clock; the progress payload refreshes the authoritative
+  // elapsed time, but the seconds counter should move between polls. The
+  // waiting state uses the same clock for "已等待 N 秒".
+  useEffect(() => {
+    if ((mode !== "progress" && mode !== "waiting_images") || !open) return;
     setClock(Date.now());
     const timer = window.setInterval(() => setClock(Date.now()), 1000);
     return () => window.clearInterval(timer);
@@ -410,6 +564,20 @@ export function TemplateLaunchModal({
 
   const handleLaunchError = (launchError: unknown, target: EvalTemplate) => {
     const api = launchError instanceof ApiError ? launchError : null;
+    // #478: a synchronous 409 does not need a terminal failure either; reuse
+    // the readiness snapshot the API returned and wait in the modal.
+    const retryReadiness =
+      api?.code === "image_not_ready" ? readinessFromDetails(api.details) : null;
+    if (retryReadiness && imageNotReadyRetriesRef.current < 2) {
+      imageNotReadyRetriesRef.current += 1;
+      clearIntent(target.id);
+      launchKeyRef.current = { templateId: target.id, key: newIdempotencyKey() };
+      setBlockers([]);
+      setWarnings([]);
+      setLaunchFailed(false);
+      enterWaitingImages(target.id, retryReadiness);
+      return;
+    }
     const nextBlockers = api ? issuesFromDetails(api.details, "blockers") : [];
     if (nextBlockers.length) {
       setBlockers(nextBlockers);
@@ -427,7 +595,12 @@ export function TemplateLaunchModal({
       message:
         launchError instanceof Error ? launchError.message : "启动失败",
       retryable: api
-        ? api.status == null || api.status >= 500 || api.code === "network_error"
+        ? api.status == null ||
+          api.status >= 500 ||
+          api.code === "network_error" ||
+          // #478: after the two automatic retries are exhausted, a 409
+          // image_not_ready is still transient; keep the manual retry path.
+          api.code === "image_not_ready"
         : true,
       requestId: api?.requestId,
       details: api?.details ?? null,
@@ -497,6 +670,21 @@ export function TemplateLaunchModal({
 
   const startLaunch = (target: EvalTemplate) => {
     if (pending || mode !== "confirm") return;
+    imageNotReadyRetriesRef.current = 0;
+    // #478: only skip the pre-check when the current snapshot is fully ready.
+    // Otherwise a fresh intent waits in the modal, warms up, and continues by
+    // itself once every selected image has a tarball.
+    if (!readiness?.ready) {
+      launchKeyRef.current = {
+        templateId: target.id,
+        key: newIdempotencyKey(),
+      };
+      setStartedAt(Date.now());
+      setClock(Date.now());
+      pollErrorsRef.current = 0;
+      enterWaitingImages(target.id, readiness);
+      return;
+    }
     if (
       !launchKeyRef.current ||
       launchKeyRef.current.templateId !== target.id ||
@@ -518,6 +706,7 @@ export function TemplateLaunchModal({
   const retryLaunch = () => {
     if (!template) return;
     clearIntent(template.id);
+    imageNotReadyRetriesRef.current = 0;
     setBlockers([]);
     setWarnings([]);
     setLaunchFailed(false);
@@ -526,15 +715,168 @@ export function TemplateLaunchModal({
     setError(null);
     const key = newIdempotencyKey();
     launchKeyRef.current = { templateId: template.id, key };
+    setStartedAt(Date.now());
+    setClock(Date.now());
+    pollErrorsRef.current = 0;
+    // #478: a retry must not bypass the image precheck. If the previous
+    // failure was a not-ready image (or readiness is unknown), wait again; the
+    // waiting state reuses the new key and continues when the snapshot is
+    // ready.
+    if (!readiness?.ready) {
+      enterWaitingImages(template.id, readiness);
+      return;
+    }
     setMode("progress");
+    void beginLaunch(template, key, true);
+  };
+
+  async function runImageAction(kind: ImagePrepAction) {
+    if (!template || mode !== "waiting_images" || imageBusy) return;
+    const session = waitingSessionRef.current;
+    const token = ++imageActionTokenRef.current;
+    setImageBusy(kind);
+    setReadinessError(null);
+    try {
+      const failedImages =
+        readiness?.images
+          .filter((image) => image.status === "failed")
+          .map((image) => image.image) ?? [];
+      const next =
+        kind === "retry"
+          ? await retryTemplateImages(
+              template.id,
+              readiness?.truncated || !failedImages.length ? undefined : failedImages,
+            )
+          : kind === "ensure"
+            ? await warmupTemplateImages(template.id)
+            : await fetchTemplateImageReadiness(template.id, { recheck: true });
+      if (waitingSessionRef.current !== session || imageActionTokenRef.current !== token) return;
+      setReadiness(next);
+      setReadinessError(null);
+      setImagePollNonce((value) => value + 1);
+    } catch (error) {
+      if (waitingSessionRef.current === session && imageActionTokenRef.current === token) {
+        setReadinessError(
+          errorText(
+            error,
+            kind === "retry"
+              ? "重试失败镜像失败"
+              : kind === "ensure"
+                ? "继续准备失败"
+                : "重新检查失败",
+          ),
+        );
+      }
+    } finally {
+      if (waitingSessionRef.current === session && imageActionTokenRef.current === token) {
+        setImageBusy(null);
+      }
+    }
+  }
+
+  // #478: escape hatch for an unreadable readiness snapshot (old backend,
+  // network failure, persistent 5xx). The normal launch gate still enforces
+  // image readiness, so this preserves the pre-#478 behavior instead of
+  // leaving the modal polling forever.
+  const forceLaunch = () => {
+    if (!template || mode !== "waiting_images" || pending) return;
+    const current = launchKeyRef.current;
+    const key =
+      current && current.templateId === template.id && current.key
+        ? current.key
+        : newIdempotencyKey();
+    launchKeyRef.current = { templateId: template.id, key };
+    setMode("progress");
+    setProgress(null);
+    setLaunchId(null);
+    setError(null);
     setStartedAt(Date.now());
     setClock(Date.now());
     pollErrorsRef.current = 0;
     void beginLaunch(template, key, true);
   };
 
+  // #478: keep polling while the backend can still finish on its own. A ready
+  // snapshot or a terminal per-image failure stops the timer; an offline worker
+  // cannot make progress, so it stops too until the operator rechecks.
+  const imagePolling =
+    open &&
+    mode === "waiting_images" &&
+    Boolean(template) &&
+    readiness?.worker?.online !== false &&
+    (readiness === null || shouldPollImageReadiness(readiness));
+
+  useEffect(() => {
+    if (!imagePolling || !template) return;
+    let cancelled = false;
+    const controller = new AbortController();
+    const poll = async () => {
+      try {
+        const next = await fetchTemplateImageReadiness(template.id, {
+          signal: controller.signal,
+        });
+        if (cancelled) return;
+        setReadiness(next);
+        setReadinessError(null);
+      } catch (error) {
+        if (cancelled || isAbortError(error)) return;
+        setReadinessError(errorText(error, "刷新镜像就绪状态失败"));
+      }
+    };
+    void poll();
+    const timer = window.setInterval(() => {
+      void poll();
+    }, IMAGE_PREP_POLL_MS);
+    return () => {
+      cancelled = true;
+      controller.abort();
+      window.clearInterval(timer);
+    };
+    // ``readiness`` is intentionally represented by ``imagePolling`` so a
+    // still-pending poll does not restart the interval on every snapshot.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [imagePolling, imagePollNonce, open, mode, template?.id]);
+
+  // #478: once every image is ready, continue the waiting intent exactly once.
+  // ``imagePolling`` is no longer true, the idempotency key is the same one the
+  // modal created before waiting, and the guard below makes React StrictMode's
+  // double effect invocation harmless.
+  useEffect(() => {
+    if (!open || mode !== "waiting_images" || !readiness?.ready || !template) return;
+    const intent = launchKeyRef.current;
+    if (!intent || intent.templateId !== template.id || !intent.key) return;
+    if (autoLaunchSessionRef.current === waitingSessionRef.current) return;
+    autoLaunchSessionRef.current = waitingSessionRef.current;
+    setProgress(null);
+    setLaunchId(null);
+    setError(null);
+    setRecovering(false);
+    setImageBusy(null);
+    setStartedAt(Date.now());
+    setClock(Date.now());
+    pollErrorsRef.current = 0;
+    setMode("progress");
+    void beginLaunch(template, intent.key, true);
+    // ``beginLaunch`` only uses setters and the current template; it must not
+    // restart the automatic continuation on every render.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, mode, readiness?.ready, template?.id]);
+
   const closeModal = () => {
-    if (mode === "progress") {
+    if (mode === "waiting_images") {
+      // Stop the automatic continuation but leave the server-side preparation
+      // alone; reopening refetches readiness and asks for confirmation again.
+      waitingSessionRef.current += 1;
+      imageActionTokenRef.current += 1;
+      setMode("confirm");
+      setReadiness(null);
+      setReadinessError(null);
+      setImageBusy(null);
+      setProgress(null);
+      setLaunchId(null);
+      setError(null);
+      message.info("已停止等待；镜像准备会在服务端继续，可稍后重新打开");
+    } else if (mode === "progress") {
       message.info("启动已转入后台，完成后会出现在评测列表");
     } else if (mode === "done" || mode === "failed") {
       clearIntent(template?.id);
@@ -567,6 +909,12 @@ export function TemplateLaunchModal({
     progress?.elapsed_seconds ?? 0,
     Math.max(0, Math.floor((clock - startedAt) / 1000)),
   );
+  // #478 review follow-up: if the readiness snapshot cannot be read (or the
+  // first read hangs), the waiting state must still have an explicit exit.
+  // Normal image preparation is allowed to run longer; only an unknown
+  // snapshot or a failed poll exposes the fallback launch.
+  const canForceLaunch =
+    Boolean(readinessError) || (readiness === null && elapsed >= 60);
   const percent =
     mode === "done" ? 100 : progress?.progress_percent ?? (pending ? 8 : 12);
   const phaseLabel =
@@ -579,11 +927,13 @@ export function TemplateLaunchModal({
       ? blocked
         ? "启动被阻断"
         : `从「${template.name}」启动？`
-      : mode === "done"
-        ? "评测已创建"
-        : mode === "failed"
-          ? "启动失败"
-          : "启动评测";
+      : mode === "waiting_images"
+        ? "等待镜像准备"
+        : mode === "done"
+          ? "评测已创建"
+          : mode === "failed"
+            ? "启动失败"
+            : "启动评测";
 
   const footer =
     mode === "confirm"
@@ -608,39 +958,45 @@ export function TemplateLaunchModal({
               确认启动
             </Button>,
           ]
-      : mode === "progress"
+      : mode === "waiting_images"
         ? [
             <Button key="close" onClick={closeModal}>
-              关闭窗口
-            </Button>,
-            <Button key="view" type="primary" disabled>
-              查看评测
+              关闭
             </Button>,
           ]
-        : mode === "done"
+        : mode === "progress"
           ? [
               <Button key="close" onClick={closeModal}>
-                关闭
+                关闭窗口
               </Button>,
-              <Button key="view" type="primary" onClick={viewRun}>
+              <Button key="view" type="primary" disabled>
                 查看评测
               </Button>,
             ]
-          : [
-              <Button key="close" onClick={closeModal}>
-                关闭
-              </Button>,
-              error?.retryable ? (
-                <Button
-                  key="retry"
-                  type="primary"
-                  icon={<Icon name="refresh" size={13} />}
-                  onClick={retryLaunch}
-                >
-                  重试
-                </Button>
-              ) : null,
-            ];
+          : mode === "done"
+            ? [
+                <Button key="close" onClick={closeModal}>
+                  关闭
+                </Button>,
+                <Button key="view" type="primary" onClick={viewRun}>
+                  查看评测
+                </Button>,
+              ]
+            : [
+                <Button key="close" onClick={closeModal}>
+                  关闭
+                </Button>,
+                error?.retryable ? (
+                  <Button
+                    key="retry"
+                    type="primary"
+                    icon={<Icon name="refresh" size={13} />}
+                    onClick={retryLaunch}
+                  >
+                    重试
+                  </Button>
+                ) : null,
+              ];
 
   return (
     <Modal
@@ -648,7 +1004,12 @@ export function TemplateLaunchModal({
       title={title}
       width={680}
       onCancel={closeModal}
-      maskClosable={mode === "confirm" || mode === "done" || mode === "failed"}
+      maskClosable={
+        mode === "confirm" ||
+        mode === "waiting_images" ||
+        mode === "done" ||
+        mode === "failed"
+      }
       footer={footer}
       rootClassName="template-launch-progress-modal"
     >
@@ -703,6 +1064,14 @@ export function TemplateLaunchModal({
               <Descriptions.Item label="镜像依赖">
                 {imageDependencyLabel(template)}
                 <div className="small muted">{imageDependencyDetail(template)}</div>
+                {readiness ? (
+                  <div className="small muted">
+                    运行时就绪 {readiness.ready_count}/{readiness.total}
+                    {readiness.ready
+                      ? ""
+                      : ` · 准备中 ${readiness.preparing_count} · 失败 ${readiness.failed_count} · 缺失 ${readiness.missing_count}`}
+                  </div>
+                ) : null}
               </Descriptions.Item>
               <Descriptions.Item label="Agent 资产">
                 {template.runtime_key} {template.runtime_version ?? ""}
@@ -752,6 +1121,34 @@ export function TemplateLaunchModal({
                 </div>
               </Descriptions.Item>
             </Descriptions>
+            {readinessLoading && !readiness ? (
+              <p className="small muted" style={{ marginTop: 14, marginBottom: 0 }}>
+                <span className="spinner" aria-hidden="true" /> 正在检查运行时镜像就绪状态…
+              </p>
+            ) : readiness && !readiness.ready ? (
+              <Alert
+                type="warning"
+                showIcon
+                style={{ marginTop: 14 }}
+                message={`运行时镜像尚未全部就绪：${readiness.ready_count}/${readiness.total}`}
+                description={
+                  <>
+                    确认启动后会先进入「等待镜像准备」，自动预热并每 3 秒检查进度；全部就绪后自动创建评测，无需再次点击。
+                    {readiness.worker?.online === false
+                      ? ` 镜像准备服务当前不可用：${readiness.worker.message || "请检查 image-prep 服务是否运行"}。`
+                      : ""}
+                  </>
+                }
+              />
+            ) : readinessError && !readiness ? (
+              <Alert
+                type="warning"
+                showIcon
+                style={{ marginTop: 14 }}
+                message="无法读取运行时镜像就绪状态"
+                description="确认启动后会在弹层内重新检查并等待镜像准备，不会直接创建失败的评测。"
+              />
+            ) : null}
             {!template.enabled ? (
               <Alert
                 type="error"
@@ -779,6 +1176,120 @@ export function TemplateLaunchModal({
             )}
           </>
         )
+      ) : mode === "waiting_images" ? (
+        <div className="launch-waiting-images" aria-live="polite">
+          <p className="small muted" style={{ marginTop: 0 }}>
+            确认启动后先等待模板选中用例的镜像准备完成；全部就绪会自动创建评测。关闭窗口会停止自动继续，但服务端准备不会中断。
+            <span className="launch-waiting-elapsed"> 已等待 {elapsed} 秒。</span>
+          </p>
+          {readiness ? (
+            <>
+            <RuntimeImagePrepCard
+              readiness={readiness}
+              error={readinessError}
+              busy={imageBusy}
+              onEnsure={() => void runImageAction("ensure")}
+              onRetry={() => void runImageAction("retry")}
+              onRecheck={() => void runImageAction("recheck")}
+            />
+            {canForceLaunch ? (
+              <div className="banner warning" style={{ marginTop: 12 }}>
+                <Icon name="alert" size={15} />
+                <div>
+                  <strong>镜像状态读取失败。</strong>{" "}
+                  {readinessError ?? "轮询超过 60 秒未返回"}；可以继续等待，或直接启动由后端兜底。
+                  <div style={{ marginTop: 8 }}>
+                    <Button
+                      size="small"
+                      onClick={forceLaunch}
+                      disabled={pending || imageBusy !== null}
+                    >
+                      仍然启动
+                    </Button>
+                  </div>
+                </div>
+              </div>
+            ) : null}
+            </>
+          ) : (
+            <div className="review-box image-prep-card">
+              <div className="image-prep-head">
+                <div>
+                  <div className="image-prep-title-row">
+                    <strong>运行时镜像准备</strong>
+                  </div>
+                  <p className="image-prep-subtitle">
+                    开评前自动检查用例镜像的 OSS tar；缺失时由后台部署服务补齐，全部就绪后自动创建评测。
+                  </p>
+                </div>
+              </div>
+              {imageBusy === "ensure" ? (
+                <div className="banner warning">
+                  <span className="spinner" aria-hidden="true" />
+                  <div>
+                    <strong>正在预热镜像…</strong> 正在把模板选中用例的缺失镜像加入准备队列。
+                  </div>
+                </div>
+              ) : readinessError ? (
+                <div className="banner danger image-prep-error-banner" role="alert">
+                  <Icon name="alert" size={15} />
+                  <div>{readinessError}</div>
+                </div>
+              ) : (
+                <div className="banner warning">
+                  <Icon name="clock" size={15} />
+                  <div>
+                    <strong>正在获取镜像状态…</strong> 很快就会显示 X/Y 就绪与逐镜像进度。
+                  </div>
+                </div>
+              )}
+              <div className="image-prep-actions">
+                <Button
+                  size="small"
+                  type="primary"
+                  loading={imageBusy === "ensure"}
+                  disabled={imageBusy !== null && imageBusy !== "ensure"}
+                  onClick={() => void runImageAction("ensure")}
+                >
+                  <Icon name="refresh" size={13} /> 继续准备
+                </Button>
+                <Button
+                  size="small"
+                  loading={imageBusy === "recheck"}
+                  disabled={imageBusy !== null && imageBusy !== "recheck"}
+                  onClick={() => void runImageAction("recheck")}
+                >
+                  <Icon name="search" size={13} /> 重新检查
+                </Button>
+                {canForceLaunch ? (
+                  <Button
+                    size="small"
+                    onClick={forceLaunch}
+                    disabled={pending || imageBusy !== null}
+                  >
+                    仍然启动
+                  </Button>
+                ) : null}
+              </div>
+              {canForceLaunch ? (
+                <p className="small muted" style={{ margin: "8px 0 0" }}>
+                  {readinessError
+                    ? "无法读取镜像状态时仍可直接启动；后端会在创建评测前继续校验，未就绪会返回可重试的 image_not_ready。"
+                    : "镜像状态读取超过 60 秒仍未返回；可以继续等待，或直接启动由后端兜底。"}
+                </p>
+              ) : null}
+            </div>
+          )}
+          {readiness?.worker?.online === false ? (
+            <div className="banner danger" style={{ marginTop: 12 }}>
+              <Icon name="alert" size={15} />
+              <div>
+                <strong>镜像准备服务不可用。</strong>{" "}
+                {readiness.worker.message || "请检查 image-prep 服务是否运行"}；恢复后可点击「重新检查」继续等待。
+              </div>
+            </div>
+          ) : null}
+        </div>
       ) : (
         <div className="launch-progress" aria-live="polite">
           <div className="launch-progress-hero">

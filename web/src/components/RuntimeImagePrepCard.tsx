@@ -379,7 +379,9 @@ export function RuntimeImagePrepCard({
         title="运行时镜像准备"
         open={detailOpen}
         onClose={() => setDetailOpen(false)}
-        width={640}
+        // Keep the detail drawer inside narrow viewports; 640px is unchanged
+        // on desktop, while the launch modal can be used from a phone.
+        width="min(640px, 100vw)"
         rootClassName="image-prep-drawer"
         footer={
           <div className="image-prep-drawer-footer">
