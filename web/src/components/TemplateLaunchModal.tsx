@@ -449,7 +449,10 @@ export function TemplateLaunchModal({
         key: stored?.key ?? "",
       });
       const terminal = applyProgress(next);
-      if (!terminal) setMode("progress");
+      // ``applyProgress`` can switch to waiting_images when a resumed launch
+      // failed with image_not_ready. Do not overwrite that state with progress:
+      // the waiting state owns the next launch and its progress id.
+      if (!terminal && next.phase !== "failed") setMode("progress");
     };
     void resume().catch((resumeError) => {
       if (!cancelled && !isAbortError(resumeError)) {
@@ -770,6 +773,28 @@ export function TemplateLaunchModal({
       }
     }
   }
+
+  // #478: escape hatch for an unreadable readiness snapshot (old backend,
+  // network failure, persistent 5xx). The normal launch gate still enforces
+  // image readiness, so this preserves the pre-#478 behavior instead of
+  // leaving the modal polling forever.
+  const forceLaunch = () => {
+    if (!template || mode !== "waiting_images" || pending) return;
+    const current = launchKeyRef.current;
+    const key =
+      current && current.templateId === template.id && current.key
+        ? current.key
+        : newIdempotencyKey();
+    launchKeyRef.current = { templateId: template.id, key };
+    setMode("progress");
+    setProgress(null);
+    setLaunchId(null);
+    setError(null);
+    setStartedAt(Date.now());
+    setClock(Date.now());
+    pollErrorsRef.current = 0;
+    void beginLaunch(template, key, true);
+  };
 
   // #478: keep polling while the backend can still finish on its own. A ready
   // snapshot or a terminal per-image failure stops the timer; an offline worker
@@ -1210,7 +1235,17 @@ export function TemplateLaunchModal({
                 >
                   <Icon name="search" size={13} /> 重新检查
                 </Button>
+                {readinessError ? (
+                  <Button size="small" onClick={forceLaunch}>
+                    仍然启动
+                  </Button>
+                ) : null}
               </div>
+              {readinessError ? (
+                <p className="small muted" style={{ margin: "8px 0 0" }}>
+                  无法读取镜像状态时仍可直接启动；后端会在创建评测前继续校验，未就绪会返回可重试的 image_not_ready。
+                </p>
+              ) : null}
             </div>
           )}
           {readiness?.worker?.online === false ? (
