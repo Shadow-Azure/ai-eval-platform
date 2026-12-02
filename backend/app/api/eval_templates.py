@@ -19,9 +19,11 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from ..agent_timeout import MAX_AGENT_TIMEOUT_SECONDS, MIN_AGENT_TIMEOUT_SECONDS
+from ..config import Settings, get_settings
 from ..db import get_session
 from ..defaults import DEFAULT_TENANT_ID
 from ..models import EvalLaunch
+from ..services import dataset_image_artifacts as artifact_service
 from ..services import eval_launches as launch_service
 from ..services import eval_templates as template_service
 from ..services import identity
@@ -129,6 +131,17 @@ class LaunchTemplateRequest(BaseModel):
     name: str | None = Field(default=None, max_length=200)
     asset_override: AssetOverrideRequest | None = None
     lineage: LaunchLineageRequest | None = None
+
+
+class TemplateImageRetryRequest(BaseModel):
+    """Issue #478: retry a subset of the template's selected case images.
+
+    Omitted means every failed/missing image of the current selection; the
+    service still intersects it with the resolved refs so a caller cannot reset
+    an image that is not part of this template.
+    """
+
+    images: list[str] | None = Field(default=None, max_length=500)
 
 
 def _http_error(
@@ -272,6 +285,70 @@ def delete_eval_template(
     except template_service.TemplateError as error:
         raise _http_error(error) from error
     return Response(status_code=204)
+
+
+# Issue #478: template-level image preflight for the launch modal. These reuse
+# the wizard's readiness/retry ledger but resolve the template's selected cases
+# on demand; none of them builds a preparation snapshot or a run.
+@router.get("/api/v1/eval-templates/{template_id}/images")
+def get_eval_template_images(
+    template_id: str,
+    recheck: Annotated[bool, Query()] = False,
+    session: Session = Depends(get_session),
+    settings: Settings = Depends(get_settings),
+    _context: identity.AuthContext = Depends(require_session),
+) -> dict:
+    """Read-only image readiness for the template's selected cases."""
+
+    try:
+        template = template_service.get_template(session, template_id)
+        return template_service.template_image_readiness(
+            session, template, settings, recheck=recheck
+        )
+    except template_service.TemplateError as error:
+        raise _http_error(error) from error
+
+
+@router.post("/api/v1/eval-templates/{template_id}/images/warmup")
+def warmup_eval_template_images(
+    template_id: str,
+    session: Session = Depends(get_session),
+    settings: Settings = Depends(get_settings),
+    _context: identity.AuthContext = Depends(require_admin),
+) -> dict:
+    """HEAD-check and enqueue the template's missing selected-case images."""
+
+    try:
+        template = template_service.get_template(session, template_id)
+        result = template_service.template_image_readiness(
+            session, template, settings, recheck=True, enqueue=True
+        )
+    except template_service.TemplateError as error:
+        raise _http_error(error) from error
+    session.commit()
+    return result
+
+
+@router.post("/api/v1/eval-templates/{template_id}/images/retry")
+def retry_eval_template_images(
+    template_id: str,
+    payload: TemplateImageRetryRequest,
+    session: Session = Depends(get_session),
+    settings: Settings = Depends(get_settings),
+    _context: identity.AuthContext = Depends(require_admin),
+) -> dict:
+    """Reset failed/missing template images so the worker retries them."""
+
+    try:
+        template = template_service.get_template(session, template_id)
+        refs = template_service.template_image_refs(session, template, settings)
+        result = artifact_service.retry_images(
+            session, refs, settings, images=payload.images
+        )
+    except template_service.TemplateError as error:
+        raise _http_error(error) from error
+    session.commit()
+    return result
 
 
 def _prefers_async(prefer: str | None) -> bool:

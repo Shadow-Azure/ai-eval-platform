@@ -629,6 +629,11 @@
   margin: 16px 0 14px;
 }
 
+/* #478: the waiting state reuses the image-prep card inside the launch modal. */
+.launch-waiting-elapsed {
+  white-space: nowrap;
+}
+
 .launch-steps {
   display: flex;
   flex-direction: column;

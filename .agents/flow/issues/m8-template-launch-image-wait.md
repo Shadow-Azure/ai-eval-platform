@@ -22,6 +22,7 @@ scope:
   - web/src/components/RuntimeImagePrepCard.tsx
   - web/src/components/TemplateBits.tsx
   - web/src/styles/templates.css
+  - web/screenshots/**
   - docs/design/eval-platform-architecture.md
   - docs/design/eval-platform-architecture.en.md
   - docs/design/eval-platform-architecture.i18n.yaml

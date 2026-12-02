@@ -1,5 +1,12 @@
 import { ApiError } from "./types";
-import { request, type CaseSelection, type CostEstimate, type ExecutionPolicy } from "./evaluations";
+import {
+  parseImageReadiness,
+  request,
+  type CaseSelection,
+  type CostEstimate,
+  type ExecutionPolicy,
+  type ImageReadiness,
+} from "./evaluations";
 
 export interface EvalTemplateExecution {
   concurrency: number;
@@ -563,6 +570,62 @@ export async function launchEvalTemplate(
       ? payload.warnings.filter((item): item is string => typeof item === "string")
       : undefined,
   };
+}
+
+/**
+ * #478: template-level image readiness mirrors the wizard's preparation
+ * readiness but resolves the images from the template's frozen case selection.
+ * The launch modal uses it for the confirm summary and the waiting state.
+ */
+export interface TemplateImageReadinessOptions {
+  recheck?: boolean;
+  signal?: AbortSignal;
+}
+
+function requireTemplateImageReadiness(payload: unknown): ImageReadiness {
+  const readiness = parseImageReadiness(payload);
+  if (!readiness) {
+    throw new ApiError("控制面返回了无法识别的镜像就绪状态", { code: "invalid_response" });
+  }
+  return readiness;
+}
+
+export async function fetchTemplateImageReadiness(
+  templateId: string,
+  options: TemplateImageReadinessOptions = {},
+): Promise<ImageReadiness> {
+  const query = options.recheck ? "?recheck=true" : "";
+  return requireTemplateImageReadiness(
+    await request(
+      `/api/v1/eval-templates/${encodeURIComponent(templateId)}/images${query}`,
+      { signal: options.signal },
+    ),
+  );
+}
+
+/** #478: idempotently enqueue missing images for a template's selected cases. */
+export async function warmupTemplateImages(templateId: string): Promise<ImageReadiness> {
+  return requireTemplateImageReadiness(
+    await request(`/api/v1/eval-templates/${encodeURIComponent(templateId)}/images/warmup`, {
+      method: "POST",
+    }),
+  );
+}
+
+/** #478: reset failed/missing rows for a template (all or the listed images). */
+export async function retryTemplateImages(
+  templateId: string,
+  images?: string[],
+): Promise<ImageReadiness> {
+  const body: { images?: string[] } = {};
+  if (images && images.length) body.images = images;
+  return requireTemplateImageReadiness(
+    await request(`/api/v1/eval-templates/${encodeURIComponent(templateId)}/images/retry`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+  );
 }
 
 function parseLaunchPhases(value: unknown): LaunchPhaseView[] {

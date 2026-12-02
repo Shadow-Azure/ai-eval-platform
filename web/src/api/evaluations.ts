@@ -408,6 +408,15 @@ export interface ImageReadinessImage {
   cleanup_error?: string | null;
 }
 
+/** #436/#478: image-prep worker heartbeat; the template launch modal stops
+ * polling while the background service cannot make progress. */
+export interface ImageReadinessWorker {
+  online: boolean;
+  enabled: boolean;
+  message: string;
+  age_seconds?: number;
+}
+
 export interface ImageReadiness {
   ready: boolean;
   total: number;
@@ -419,6 +428,12 @@ export interface ImageReadiness {
   truncated: boolean;
   checked_at: string | null;
   images: ImageReadinessImage[];
+  /** #436: liveness of the image-prep worker; absent on legacy responses. */
+  worker?: ImageReadinessWorker;
+  /** #436: queued vs. processing split inside ``preparing_count``. */
+  processing_count?: number;
+  queued_count?: number;
+  enqueued_count?: number;
 }
 
 export interface PrepareResponse {
@@ -1267,6 +1282,18 @@ function parseImageReadinessImage(value: unknown): ImageReadinessImage | null {
   };
 }
 
+function parseImageReadinessWorker(value: unknown): ImageReadinessWorker | null {
+  if (!isRecord(value)) return null;
+  return {
+    online: value.online === true,
+    // A legacy/partial response may omit ``enabled``; only an explicit false
+    // means the operator disabled the worker.
+    enabled: value.enabled !== false,
+    message: readString(value.message),
+    age_seconds: readOptionalNumber(value.age_seconds) ?? undefined,
+  };
+}
+
 /** Parse the `image_readiness` block; null keeps legacy responses working. */
 export function parseImageReadiness(payload: unknown): ImageReadiness | null {
   if (!isRecord(payload)) return null;
@@ -1285,6 +1312,10 @@ export function parseImageReadiness(payload: unknown): ImageReadiness | null {
           .map(parseImageReadinessImage)
           .filter((entry): entry is ImageReadinessImage => entry !== null)
       : [],
+    worker: parseImageReadinessWorker(payload.worker) ?? undefined,
+    processing_count: readOptionalNumber(payload.processing_count) ?? undefined,
+    queued_count: readOptionalNumber(payload.queued_count) ?? undefined,
+    enqueued_count: readOptionalNumber(payload.enqueued_count) ?? undefined,
   };
 }
 
