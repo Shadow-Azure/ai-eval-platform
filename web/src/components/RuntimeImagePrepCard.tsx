@@ -2,6 +2,7 @@ import { useState } from "react";
 import { Button, Drawer, Tag } from "antd";
 import type {
   ImageCleanupStatus,
+  ImagePrepStage,
   ImageReadiness,
   ImageReadinessImage,
   ImageReadinessStatus,
@@ -14,7 +15,40 @@ export const IMAGE_PREP_POLL_MS = 3000;
 /** How many per-image chips fit before the card collapses the rest into "+N". */
 const IMAGE_CHIP_LIMIT = 8;
 
+/**
+ * #481: a stage whose worker confirmation is older than this is rendered as
+ * "no progress" — the refresh loop writes every 10s when the worker is alive.
+ */
+const STAGE_STALE_MS = 60_000;
+
 export type ImagePrepAction = "ensure" | "retry" | "recheck";
+
+const STAGE_LABELS: Record<ImagePrepStage, string> = {
+  pull: "拉取中",
+  save: "打包中",
+  upload: "上传中",
+};
+
+function stageLabel(stage: ImagePrepStage): string {
+  return STAGE_LABELS[stage] ?? stage;
+}
+
+/** Human age for a stage confirmation timestamp; empty when unknown. */
+function stageAgeText(value: string | null | undefined, nowMs: number): string {
+  if (!value) return "";
+  const time = new Date(value).getTime();
+  if (Number.isNaN(time)) return "";
+  const age = Math.max(0, nowMs - time);
+  if (age < 15_000) return "刚刚";
+  if (age < 60_000) return `${Math.round(age / 1000)} 秒前`;
+  return `${Math.round(age / 60_000)} 分钟前`;
+}
+
+function etaText(etaSeconds: number | null | undefined): string | null {
+  if (etaSeconds === null || etaSeconds === undefined || etaSeconds <= 0) return null;
+  if (etaSeconds < 60) return "预计剩余 <1 分钟";
+  return `预计剩余 ~${Math.max(1, Math.round(etaSeconds / 60))} 分钟`;
+}
 
 interface RuntimeImagePrepCardProps {
   readiness: ImageReadiness;
@@ -127,6 +161,15 @@ const CHIP_STATUS_ORDER: Record<ImageReadinessStatus, number> = {
   failed: 3,
 };
 
+/** #481: a stage confirmation older than the refresh cadence means the worker
+ * stopped making progress (or died); the UI says so instead of a frozen spin. */
+function isStageStale(value: string | null | undefined, nowMs: number): boolean {
+  if (!value) return false;
+  const time = new Date(value).getTime();
+  if (Number.isNaN(time)) return false;
+  return nowMs - time > STAGE_STALE_MS;
+}
+
 export function RuntimeImagePrepCard({
   readiness,
   error,
@@ -163,6 +206,14 @@ export function RuntimeImagePrepCard({
     !readiness.ready && (readiness.failed_count === 0 || readiness.missing_count > 0);
   const actionBusy = busy !== null && busy !== undefined;
   const bannerIcon = readiness.ready && !cleanupFailed ? "check" : "alert";
+  // #481: the running worker's lane count (fallback: the response-level value,
+  // then 1 for legacy responses) drives the "并发 N 路" copy, replacing the
+  // stale "串行" wording that contradicted the actual concurrency.
+  const concurrency =
+    readiness.worker?.concurrency ?? readiness.concurrency ?? 1;
+  const eta = etaText(readiness.eta_seconds);
+  const queuedCount = readiness.queued_count ?? 0;
+  const processingCount = readiness.processing_count ?? readiness.preparing_count;
 
   const bannerText = readiness.ready ? (
     cleanupFailed ? (
@@ -198,11 +249,30 @@ export function RuntimeImagePrepCard({
       <strong>清理策略</strong>
       <p>
         每个镜像完成上传并通过 HEAD 校验后，后台立即删除本地 docker 镜像与临时 tar；失败或重试前也先清理。
-        准备任务串行执行，部署机同时只保留一个正在处理的镜像，启动时还会扫描并清理上次遗留的镜像与临时文件。
+        准备任务最多 {concurrency} 路并发执行，每个镜像按 拉取 → 打包 → 上传 → HEAD 校验
+        推进；连续失败/超时的镜像源会被熔断冷却，同一源超时后先重试一次以复用已下载的镜像层。
+        启动时还会扫描并清理上次遗留的镜像与临时文件。
       </p>
     </div>
   );
   const checkedAtText = formatCheckedAt(readiness.checked_at);
+  const nowMs = Date.now();
+
+  function stageLine(image: ImageReadinessImage) {
+    if (image.status !== "preparing" || !image.stage) return null;
+    const ageText = stageAgeText(image.stage_updated_at, nowMs);
+    const stale = ageText !== "" && isStageStale(image.stage_updated_at, nowMs);
+    return (
+      <div className={stale ? "small image-prep-stage is-stale" : "small image-prep-stage"}>
+        {stageLabel(image.stage)}
+        {image.stage === "save" || image.stage === "upload" || image.progress_bytes
+          ? ` · ${formatBytes(image.progress_bytes)}`
+          : ""}
+        {ageText ? ` · 确认于 ${ageText}` : ""}
+        {stale ? " · 长时间无进展，请检查 image-prep 服务" : ""}
+      </div>
+    );
+  }
 
   function detailRow(image: ImageReadinessImage) {
     // The ledger always derives a destination key; only ready/preparing rows
@@ -237,6 +307,7 @@ export function RuntimeImagePrepCard({
           <span className="muted">后台本地清理</span>
           {cleanupTag(image.cleanup_status, image.status)}
         </div>
+        {stageLine(image)}
         {image.error ? <div className="small image-prep-detail-error">{image.error}</div> : null}
         {image.cleanup_error ? (
           <div className="small image-prep-detail-error">清理失败：{image.cleanup_error}</div>
@@ -297,6 +368,12 @@ export function RuntimeImagePrepCard({
             <span className="status-dot failed" aria-hidden="true" />
             失败 {readiness.failed_count}
           </span>
+          {readiness.preparing_count > 0 && eta ? (
+            <span className="image-prep-eta" role="status">
+              <span className="status-dot preparing image-prep-status-dot" aria-hidden="true" />
+              {`并发 ${concurrency} 路 · ${eta}`}
+            </span>
+          ) : null}
           {busy === "ensure" ? (
             <span className="image-prep-enqueue-hint" role="status">
               <span className="status-dot preparing image-prep-status-dot" aria-hidden="true" />
@@ -365,7 +442,9 @@ export function RuntimeImagePrepCard({
           >
             <Icon name="search" size={13} /> 重新检查
           </Button>
-          <span className="small muted image-prep-action-hint">镜像串行准备 · 上传后自动清理</span>
+          <span className="small muted image-prep-action-hint">
+            {`镜像并发准备（${concurrency} 路）· 上传后自动清理`}
+          </span>
         </div>
         {error ? (
           <div className="banner danger image-prep-error-banner" role="alert">
@@ -400,7 +479,7 @@ export function RuntimeImagePrepCard({
         }
       >
         <p className="small muted image-prep-drawer-subtitle">
-          {readyCount}/{total} 就绪 · 由后台部署服务串行处理
+          {`${readyCount}/${total} 就绪 · 后台部署服务并发 ${concurrency} 路 · 排队 ${queuedCount} · 处理中 ${processingCount}`}
         </p>
         <div className={`banner ${tone}`}>
           <Icon name={bannerIcon} size={15} />

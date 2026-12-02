@@ -241,14 +241,24 @@ services:
       DOCKER_TLS_CERTDIR: ""
       # The healthcheck CLI talks to the same TCP listener the worker uses.
       DOCKER_HOST: tcp://127.0.0.1:2375
-    command:
-      - "--host=tcp://0.0.0.0:2375"
-      - "--host=unix:///var/run/docker.sock"
-      - "--data-root=/var/lib/docker"
-      # M8 (#439): one image pull is limited by per-layer parallelism; the
-      # daemon default is 3. Raising it to 8 lets a single layer-rich image
-      # use more of the source's bandwidth. Override for a smaller disk/host.
-      - "--max-concurrent-downloads=${IMAGE_PREP_DIND_MAX_CONCURRENT_DOWNLOADS:-8}"
+      # #481: optional registry mirror for the DinD daemon (the host daemon's
+      # mirror never applies inside DinD). Empty keeps direct pulls; set it to
+      # a fast mirror URL (for example the deployment's Aliyun accelerator) to
+      # route Hub image layers through it. The entrypoint below appends the
+      # flag only when the variable is non-empty.
+      IMAGE_PREP_DIND_MAX_CONCURRENT_DOWNLOADS: ${IMAGE_PREP_DIND_MAX_CONCURRENT_DOWNLOADS:-8}
+      IMAGE_PREP_DIND_REGISTRY_MIRROR: ${IMAGE_PREP_DIND_REGISTRY_MIRROR:-}
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - >-
+        exec dockerd
+        --host=tcp://0.0.0.0:2375
+        --host=unix:///var/run/docker.sock
+        --data-root=/var/lib/docker
+        --max-concurrent-downloads=$${IMAGE_PREP_DIND_MAX_CONCURRENT_DOWNLOADS:-8}
+        $${IMAGE_PREP_DIND_REGISTRY_MIRROR:+"--registry-mirror=$$IMAGE_PREP_DIND_REGISTRY_MIRROR"}
+    command: []
     volumes:
       - ${DATASET_IMAGE_PREP_DATA_DIR:-/data/ai-eval-image-prep}/docker:/var/lib/docker
     healthcheck:
@@ -293,6 +303,14 @@ services:
       DATASET_IMAGE_PREP_HEARTBEAT_PATH: /tmp/image-prep-heartbeat
       DATASET_IMAGE_PREP_HEARTBEAT_TIMEOUT_SECONDS: ${DATASET_IMAGE_PREP_HEARTBEAT_TIMEOUT_SECONDS:-120}
       DATASET_IMAGE_PREP_MAX_ATTEMPTS: ${DATASET_IMAGE_PREP_MAX_ATTEMPTS:-3}
+      # #481 acceleration knobs: configurable per-source pull budget, one
+      # same-source retry (DinD keeps completed layers), a source circuit
+      # breaker and the live stage/ETA plumbing consumed by the launch modal.
+      DATASET_IMAGE_PREP_PULL_TIMEOUT_SECONDS: ${DATASET_IMAGE_PREP_PULL_TIMEOUT_SECONDS:-1800}
+      DATASET_IMAGE_PREP_PULL_ATTEMPTS_PER_SOURCE: ${DATASET_IMAGE_PREP_PULL_ATTEMPTS_PER_SOURCE:-2}
+      DATASET_IMAGE_PREP_SOURCE_FAILURE_THRESHOLD: ${DATASET_IMAGE_PREP_SOURCE_FAILURE_THRESHOLD:-2}
+      DATASET_IMAGE_PREP_SOURCE_COOLDOWN_SECONDS: ${DATASET_IMAGE_PREP_SOURCE_COOLDOWN_SECONDS:-600}
+      DATASET_IMAGE_PREP_PROGRESS_INTERVAL_SECONDS: ${DATASET_IMAGE_PREP_PROGRESS_INTERVAL_SECONDS:-10}
       # Dedicated DinD daemon only; never the host Docker socket. Do not inject
       # RUNNER_EGRESS_PROXY here: that proxy allows GitHub only, while Docker
       # Hub pulls must go direct.

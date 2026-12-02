@@ -390,6 +390,9 @@ export interface PreparationSummary {
 /** #290: per-image OSS tar readiness for the images selected by a preparation. */
 export type ImageReadinessStatus = "ready" | "preparing" | "missing" | "failed";
 
+/** #481: live worker stage while a claimed row is being prepared. */
+export type ImagePrepStage = "pull" | "save" | "upload";
+
 export type ImageCleanupStatus = "pending" | "done" | "failed";
 
 export interface ImageReadinessImage {
@@ -406,6 +409,12 @@ export interface ImageReadinessImage {
   next_attempt_at?: string | null;
   cleanup_status?: ImageCleanupStatus | null;
   cleanup_error?: string | null;
+  /** #481: live stage ("pull" | "save" | "upload"); null outside preparing. */
+  stage?: ImagePrepStage | null;
+  /** #481: when the stage was last confirmed alive by the worker. */
+  stage_updated_at?: string | null;
+  /** #481: bytes known so far (growing tar during save; tar size on upload). */
+  progress_bytes?: number | null;
 }
 
 /** #436/#478: image-prep worker heartbeat; the template launch modal stops
@@ -415,6 +424,8 @@ export interface ImageReadinessWorker {
   enabled: boolean;
   message: string;
   age_seconds?: number;
+  /** #481: lane count the running worker reported (1-4). */
+  concurrency?: number;
 }
 
 export interface ImageReadiness {
@@ -434,6 +445,10 @@ export interface ImageReadiness {
   processing_count?: number;
   queued_count?: number;
   enqueued_count?: number;
+  /** #481: worker lane count for the "并发 N 路" copy. */
+  concurrency?: number;
+  /** #481: rolling queue ETA in seconds; null without history or when done. */
+  eta_seconds?: number | null;
 }
 
 export interface PrepareResponse {
@@ -1261,6 +1276,10 @@ function parseImageReadinessStatus(value: unknown): ImageReadinessStatus {
   return value === "ready" || value === "preparing" || value === "failed" ? value : "missing";
 }
 
+function parseImagePrepStage(value: unknown): ImagePrepStage | null {
+  return value === "pull" || value === "save" || value === "upload" ? value : null;
+}
+
 function parseImageCleanupStatus(value: unknown): ImageCleanupStatus | null {
   return value === "pending" || value === "done" || value === "failed" ? value : null;
 }
@@ -1279,6 +1298,9 @@ function parseImageReadinessImage(value: unknown): ImageReadinessImage | null {
     next_attempt_at: readOptionalString(value.next_attempt_at),
     cleanup_status: parseImageCleanupStatus(value.cleanup_status),
     cleanup_error: readOptionalString(value.cleanup_error),
+    stage: parseImagePrepStage(value.stage),
+    stage_updated_at: readOptionalString(value.stage_updated_at),
+    progress_bytes: readOptionalNumber(value.progress_bytes),
   };
 }
 
@@ -1291,6 +1313,7 @@ function parseImageReadinessWorker(value: unknown): ImageReadinessWorker | null 
     enabled: value.enabled !== false,
     message: readString(value.message),
     age_seconds: readOptionalNumber(value.age_seconds) ?? undefined,
+    concurrency: readOptionalNumber(value.concurrency) ?? undefined,
   };
 }
 
@@ -1316,6 +1339,11 @@ export function parseImageReadiness(payload: unknown): ImageReadiness | null {
     processing_count: readOptionalNumber(payload.processing_count) ?? undefined,
     queued_count: readOptionalNumber(payload.queued_count) ?? undefined,
     enqueued_count: readOptionalNumber(payload.enqueued_count) ?? undefined,
+    concurrency: readOptionalNumber(payload.concurrency) ?? undefined,
+    eta_seconds:
+      typeof payload.eta_seconds === "number" && Number.isFinite(payload.eta_seconds)
+        ? payload.eta_seconds
+        : null,
   };
 }
 

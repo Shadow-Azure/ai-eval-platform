@@ -623,6 +623,20 @@
   color: var(--primary);
 }
 
+/* #481: live queue ETA and per-image stage progress inside the detail rows. */
+.image-prep-stats .image-prep-eta {
+  color: var(--primary);
+}
+
+.image-prep-stage {
+  margin-top: 6px;
+  color: var(--primary);
+}
+
+.image-prep-stage.is-stale {
+  color: var(--danger);
+}
+
 .image-prep-chips {
   display: flex;
   flex-wrap: wrap;

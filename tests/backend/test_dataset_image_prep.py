@@ -13,6 +13,7 @@ import threading
 import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from concurrent.futures import Future
 from types import SimpleNamespace
 
 import pytest
@@ -39,19 +40,27 @@ PAYLOAD = b"compressed-tar-bytes" * 32
 
 
 class FakeDocker:
-    """In-memory ``ImagePreparer`` recording the worker's command sequence."""
+    """In-memory ``ImagePreparer`` recording the worker's command sequence.
+
+    ``transient_fail_refs`` fail exactly once per ref with a transient
+    (timeout/EOF) error so #481's same-source retry is exercised; ``fail_pulls``
+    / ``fail_pull_refs`` always fail with a non-transient message.
+    """
 
     def __init__(
         self,
         *,
         fail_pulls: bool = False,
         fail_pull_refs: set[str] | None = None,
+        transient_fail_refs: set[str] | None = None,
         fail_removes: bool = False,
         export_bytes: bytes = PAYLOAD,
         image_size_bytes: int | None = None,
     ) -> None:
         self.fail_pulls = fail_pulls
         self.fail_pull_refs = fail_pull_refs or set()
+        self.transient_fail_refs = transient_fail_refs or set()
+        self._transient_failed: set[str] = set()
         self.fail_removes = fail_removes
         self.export_bytes = export_bytes
         self.image_size_bytes = image_size_bytes
@@ -59,21 +68,34 @@ class FakeDocker:
         self.tag_calls: list[tuple[str, str]] = []
         self.export_calls: list[tuple[str, str]] = []
         self.remove_calls: list[str] = []
+        self.login_calls: list[tuple[str, str, str]] = []
+        self.clear_login_calls = 0
         self.images: set[str] = set()
 
     def pull(self, ref: str, platform: str) -> None:
         self.pull_calls.append((ref, platform))
         if self.fail_pulls or ref in self.fail_pull_refs:
             raise DockerCommandError(f"模拟拉取失败：{ref}")
+        if ref in self.transient_fail_refs and ref not in self._transient_failed:
+            self._transient_failed.add(ref)
+            raise DockerCommandError("拉取镜像超时：unexpected EOF")
         self.images.add(ref)
+
+    def login(self, registry: str, username: str, password: str) -> None:
+        self.login_calls.append((registry, username, password))
+
+    def clear_login(self) -> None:
+        self.clear_login_calls += 1
 
     def tag(self, src: str, dst: str) -> None:
         self.tag_calls.append((src, dst))
         self.images.add(dst)
 
-    def export_gzip(self, ref: str, path: str) -> int:
+    def export_gzip(self, ref: str, path: str, *, on_progress=None) -> int:
         target = Path(path)
         target.write_bytes(self.export_bytes)
+        if on_progress is not None:
+            on_progress(len(self.export_bytes))
         self.export_calls.append((ref, str(target)))
         return len(self.export_bytes)
 
@@ -630,6 +652,11 @@ def test_startup_sweep_cleans_an_interrupted_preparing_row_and_fresh_tarball(
     row.claimed_at = datetime.now(UTC) - timedelta(minutes=5)
     row.lease_owner = "old-host:1"
     row.local_cleanup = "pending"
+    # §6.7: the interrupted attempt leaves stage residue behind; the startup
+    # reclaim must clear it along with the lease.
+    row.stage = "pull"
+    row.stage_updated_at = datetime.now(UTC) - timedelta(minutes=5)
+    row.progress_bytes = 4096
     session.commit()
     # Interrupted pulls leave a fresh tar behind; startup must not wait for the
     # 1h stale cutoff.
@@ -652,6 +679,9 @@ def test_startup_sweep_cleans_an_interrupted_preparing_row_and_fresh_tarball(
     assert abs((_utc(row.next_attempt_at) - now).total_seconds()) < 1
     assert row.claimed_at is None
     assert row.lease_owner is None
+    assert row.stage is None
+    assert row.stage_updated_at is None
+    assert row.progress_bytes is None
 
 
 def test_startup_sweep_reclaims_an_active_lease_but_periodic_does_not(
@@ -777,12 +807,12 @@ def test_write_db_heartbeat_uses_a_session_and_never_raises(
     monkeypatch.setattr(
         worker,
         "record_image_prep_heartbeat",
-        lambda session: calls.append(session),
+        lambda session, **_kwargs: calls.append(session),
     )
     worker.write_db_heartbeat()
     assert calls == ["session"]
 
-    def fail(_session: object) -> None:
+    def fail(_session: object, **_kwargs) -> None:
         raise RuntimeError("database down")
 
     monkeypatch.setattr(worker, "record_image_prep_heartbeat", fail)
@@ -876,3 +906,375 @@ def test_preparation_concurrency_is_bounded() -> None:
     assert worker.preparation_concurrency(SimpleNamespace(dataset_image_prep_concurrency=0)) == 1
     assert worker.preparation_concurrency(SimpleNamespace(dataset_image_prep_concurrency=2)) == 2
     assert worker.preparation_concurrency(SimpleNamespace(dataset_image_prep_concurrency=9)) == 4
+
+
+# ---------------------------------------------------------------------------
+# #481: same-source retry, auth login and live progress notifications
+# ---------------------------------------------------------------------------
+
+
+def _save_override_sources(session: Session, records: list[dict]) -> None:
+    from app.services.dataset_images import parse_source_records, save_override
+
+    save_override(session, parse_source_records(records), updated_by="test")
+    session.commit()
+
+
+def test_prepare_one_retries_a_transient_pull_on_the_same_source(
+    session: Session, tmp_path: Path
+) -> None:
+    """A transient EOF/timeout retries the same ref (DinD keeps its layers)."""
+
+    settings = _settings(
+        tmp_path / "work",
+        sources="docker.io,ghcr.io/acme",
+        dataset_image_prep_pull_attempts_per_source=2,
+    )
+    _queue(session, settings)
+    docker = FakeDocker(transient_fail_refs={IMAGE})
+
+    outcome = prepare_one(session, settings, docker=docker, store=FakeStore())
+
+    assert outcome.status == "ready"
+    assert outcome.source == "Docker Hub"
+    # Same ref pulled twice (first attempt failed transiently), then success:
+    # no fall through to the ghcr.io mirror.
+    assert docker.pull_calls == [(IMAGE, "linux/amd64"), (IMAGE, "linux/amd64")]
+    assert docker.tag_calls == []
+
+
+def test_prepare_one_moves_to_the_next_source_on_a_permanent_pull_error(
+    session: Session, tmp_path: Path
+) -> None:
+    settings = _settings(
+        tmp_path / "work",
+        sources="docker.io,ghcr.io/acme",
+        dataset_image_prep_pull_attempts_per_source=2,
+    )
+    _queue(session, settings)
+    docker = FakeDocker(fail_pull_refs={IMAGE})
+
+    outcome = prepare_one(session, settings, docker=docker, store=FakeStore())
+
+    assert outcome.status == "ready"
+    assert outcome.source == "ghcr.io/acme"
+    # A non-transient failure is not retried on the same source.
+    assert docker.pull_calls == [(IMAGE, "linux/amd64"), (MIRROR, "linux/amd64")]
+    assert docker.tag_calls == [(MIRROR, IMAGE)]
+
+
+def test_prepare_one_logs_in_for_an_authenticated_source(
+    session: Session, tmp_path: Path
+) -> None:
+    settings = _settings(tmp_path / "work", sources="docker.io")
+    _queue(session, settings)
+    _save_override_sources(
+        session,
+        [
+            {
+                "name": "ACR",
+                "registry": "registry.example.cn",
+                "prefix": "",
+                "enabled": True,
+                "auth": {"username": "puller", "password": "secret-token"},
+            }
+        ],
+    )
+    docker = FakeDocker()
+
+    outcome = prepare_one(session, settings, docker=docker, store=FakeStore())
+
+    assert outcome.status == "ready"
+    # Login happens before the pull against that registry, credentials travel
+    # verbatim to the fake preparer, and the thread-local login is cleared.
+    assert docker.login_calls == [("registry.example.cn", "puller", "secret-token")]
+    assert docker.clear_login_calls == 1
+    row = _row(session)
+    assert row.source == "ACR"
+
+
+def test_prepare_one_reports_stage_progress_notifications(
+    session: Session, tmp_path: Path
+) -> None:
+    settings = _settings(tmp_path / "work", sources="docker.io")
+    _queue(session, settings)
+    docker = FakeDocker()
+    notifications: list[tuple[str, int | None]] = []
+
+    outcome = prepare_one(
+        session,
+        settings,
+        docker=docker,
+        store=FakeStore(),
+        progress=lambda stage, written: notifications.append((stage, written)),
+    )
+
+    assert outcome.status == "ready"
+    assert notifications == [
+        ("pull", None),
+        ("save", 0),
+        ("save", len(PAYLOAD)),
+        ("save", len(PAYLOAD)),
+        ("upload", len(PAYLOAD)),
+    ]
+    row = _row(session)
+    # The attempt is terminal: no stage may survive on a ready row.
+    assert row.stage is None
+    assert row.stage_updated_at is None
+    assert row.progress_bytes is None
+
+
+def test_prepare_one_progress_factory_persists_stage_on_the_row(
+    session: Session, tmp_path: Path
+) -> None:
+    settings = _settings(tmp_path / "work", sources="docker.io")
+    _queue(session, settings)
+    docker = FakeDocker()
+
+    outcome = prepare_one(
+        session,
+        settings,
+        docker=docker,
+        store=FakeStore(),
+        progress_factory=lambda _session, _row: lambda stage, _written: None,
+    )
+
+    assert outcome.status == "ready"
+    row = _row(session)
+    assert row.stage is None
+
+
+def test_stage_progress_throttles_mid_stage_writes() -> None:
+    row = SimpleNamespace(stage=None, stage_updated_at=None, progress_bytes=None)
+    commits: list[int] = []
+
+    class FakeSession:
+        def commit(self) -> None:
+            commits.append(1)
+
+        def rollback(self) -> None:
+            pass
+
+    ticks = iter(range(1000))
+    progress = worker.StageProgress(
+        FakeSession(), row, interval=10.0, clock=lambda: next(ticks)
+    )
+
+    progress("pull", None)  # first stage -> written
+    progress("pull", None)  # 1 tick later -> throttled
+    progress("save", 1024)  # stage change -> written
+    progress("save", 2048)  # 1 tick later -> throttled
+    progress("upload", 4096)  # stage change -> written
+
+    assert row.stage == "upload"
+    assert row.progress_bytes == 4096
+    assert row.stage_updated_at is not None
+    assert len(commits) == 3
+
+
+def test_refresh_stage_heartbeats_touches_claimed_rows(
+    session: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class _CtxSession:
+        def __init__(self, target: Session) -> None:
+            self._target = target
+
+        def __enter__(self) -> Session:
+            return self._target
+
+        def __exit__(self, *_args) -> bool:
+            return False
+
+    monkeypatch.setattr(worker, "SessionLocal", lambda: _CtxSession(session))
+    settings = Settings()
+    _queue(session, settings)
+    row = _row(session)
+    row.claimed_at = datetime.now(UTC)
+    row.stage = "pull"
+    stale = datetime.now(UTC) - timedelta(seconds=120)
+    row.stage_updated_at = stale
+    session.commit()
+
+    refreshed = worker.refresh_stage_heartbeats()
+
+    assert refreshed == 1
+    session.expire_all()
+    fresh = (
+        session.query(artifacts.DatasetImageArtifact)
+        .filter_by(image_ref=row.image_ref)
+        .one()
+    )
+    assert fresh.stage_updated_at is not None
+    # SQLite returns naive datetimes; compare on the UTC axis.
+    assert _utc(fresh.stage_updated_at) > stale
+
+
+# ---------------------------------------------------------------------------
+
+# ---------------------------------------------------------------------------
+# #481: injectable main loop (run_loop) — refill, empty-queue pacing, sweep
+# ---------------------------------------------------------------------------
+
+
+class ScriptedExecutor:
+    """Executor stub resolving each submitted task from a scripted outcome.
+
+    A script entry is a ``PrepareOutcome`` (the task completes with it) or
+    ``None`` (the task stays pending forever — a long in-flight pull).
+    """
+
+    def __init__(self, script: list) -> None:
+        self.script = list(script)
+        self.submitted = 0
+
+    def submit(self, _fn, *_args):
+        index = self.submitted
+        self.submitted += 1
+        future = Future()
+        outcome = (
+            self.script[index]
+            if index < len(self.script)
+            else prep.PrepareOutcome(claimed=False)
+        )
+        if outcome is not None:
+            future.set_result(outcome)
+        return future
+
+
+def test_run_loop_refills_free_lanes_while_a_long_pull_is_in_flight() -> None:
+    """The old idle flag stopped submitting behind one long task; run_loop
+    must keep every lane busy as soon as a slot frees up."""
+
+    # Lane 1 claims an image, lane 2 stays in flight forever, later claims
+    # find an empty queue. One empty-claim sleep then stops the loop.
+    executor = ScriptedExecutor(
+        [
+            prep.PrepareOutcome(claimed=True),
+            None,  # long pull, never finishes
+            prep.PrepareOutcome(claimed=True),
+            prep.PrepareOutcome(claimed=False),
+        ]
+    )
+    sleeps: list[float] = []
+    state = {"sleeps": 0, "stop": False}
+
+    def sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        state["sleeps"] += 1
+        if state["sleeps"] >= 1:
+            state["stop"] = True
+
+    worker.run_loop(
+        SimpleNamespace(),
+        object(),
+        pool=executor,
+        should_stop=lambda: state["stop"],
+        poll_seconds=0.01,
+        concurrency=2,
+        clock=lambda: 0.0,
+        sleep=sleep,
+    )
+
+    # Two initial submissions, then two refills that happened while the long
+    # pull (entry 1) was still in flight — the queue never stalled behind it.
+    assert executor.submitted == 4
+    assert sleeps == [0.01]
+
+
+def test_run_loop_paces_an_empty_queue_instead_of_hot_claiming() -> None:
+    executor = ScriptedExecutor(
+        [prep.PrepareOutcome(claimed=False), prep.PrepareOutcome(claimed=False)]
+    )
+    sleeps: list[float] = []
+    state = {"sleeps": 0, "stop": False}
+
+    def sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        state["sleeps"] += 1
+        if state["sleeps"] >= 1:
+            state["stop"] = True
+
+    worker.run_loop(
+        SimpleNamespace(),
+        object(),
+        pool=executor,
+        should_stop=lambda: state["stop"],
+        poll_seconds=0.02,
+        concurrency=2,
+        clock=lambda: 0.0,
+        sleep=sleep,
+    )
+
+    # One batch of empty claims, then a poll-paced sleep — no resubmission.
+    assert executor.submitted == 2
+    assert sleeps == [0.02]
+
+
+def test_run_loop_sweeps_only_after_draining_active_tasks() -> None:
+    """While a task is in flight the due sweep waits (drain first), and no new
+    task is submitted once the sweep window opened."""
+
+    executor = ScriptedExecutor([None])  # one task, in flight forever
+    sweeps: list[bool] = []
+    iterations = {"count": 0}
+
+    def clock() -> float:
+        iterations["count"] += 1
+        # Call 1 is the next_sweep initializer, call 2 is iteration 1 (t=0,
+        # sweep not due); later iterations are far past due.
+        return 0.0 if iterations["count"] <= 2 else 100.0
+
+    def should_stop() -> bool:
+        return iterations["count"] >= 4
+
+    worker.run_loop(
+        SimpleNamespace(),
+        object(),
+        pool=executor,
+        should_stop=should_stop,
+        poll_seconds=0.005,
+        concurrency=1,
+        sweep_interval=5.0,
+        clock=clock,
+        sleep=lambda _seconds: None,
+        sweeper=lambda *_args, **_kwargs: sweeps.append(True),
+    )
+
+    assert executor.submitted == 1  # nothing submitted after the drain began
+    assert sweeps == []  # the in-flight task blocked the sweep
+
+
+def test_run_loop_sweeps_after_drain_and_pauses_refill_until_reset() -> None:
+    executor = ScriptedExecutor([prep.PrepareOutcome(claimed=True)])
+    sweeps: list[bool] = []
+
+    def sweeper(*_args, **_kwargs) -> None:
+        sweeps.append(True)
+
+    iterations = {"count": 0}
+
+    def clock() -> float:
+        iterations["count"] += 1
+        # Call 1 initialises next_sweep at t=0; iteration 1 runs at t=0 too
+        # (sweep not due), later iterations are past due.
+        return 0.0 if iterations["count"] <= 2 else 100.0
+
+    def should_stop() -> bool:
+        return len(sweeps) >= 1
+
+    worker.run_loop(
+        SimpleNamespace(),
+        object(),
+        pool=executor,
+        should_stop=should_stop,
+        poll_seconds=0.005,
+        concurrency=1,
+        sweep_interval=5.0,
+        clock=clock,
+        sleep=lambda _seconds: None,
+        sweeper=sweeper,
+    )
+
+    # The claimed task finished, the queue drained and the due sweep ran once.
+    assert executor.submitted == 1
+    assert len(sweeps) == 1

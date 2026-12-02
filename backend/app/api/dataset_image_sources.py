@@ -1,4 +1,10 @@
-"""M8-26: administrator-editable public image source settings."""
+"""M8-26: administrator-editable public image source settings.
+
+#481: a source may carry optional pull credentials (``auth``) for registries
+that require them (Aliyun ACR, 1ms.run, a private pull-through cache). Secrets
+are stored with the override, are used server-side for probes and
+``docker login``, and never leave the API: responses only include ``has_auth``.
+"""
 
 from __future__ import annotations
 
@@ -11,6 +17,7 @@ from ..db import get_session
 from ..services import identity
 from ..services.dataset_images import (
     clear_override,
+    override_sources,
     parse_source_records,
     save_override,
     sources_view,
@@ -21,11 +28,19 @@ from .errors import error_detail
 router = APIRouter(tags=["settings"])
 
 
+class ImageSourceAuthInput(BaseModel):
+    username: str = Field(min_length=1, max_length=200)
+    # Empty means "keep the stored secret for this source name"; the API never
+    # echoes passwords back, so the console sends an empty password on edit.
+    password: str = Field(default="", max_length=500)
+
+
 class ImageSourceInput(BaseModel):
     name: str = Field(min_length=1, max_length=200)
     registry: str = Field(min_length=1, max_length=300)
     prefix: str = Field(default="", max_length=200)
     enabled: bool = True
+    auth: ImageSourceAuthInput | None = None
 
 
 class ReplaceImageSourcesRequest(BaseModel):
@@ -53,7 +68,10 @@ def replace_dataset_image_sources(
     context: identity.AuthContext = Depends(require_admin),
 ) -> dict:
     try:
-        sources = parse_source_records([item.model_dump() for item in payload.sources])
+        sources = parse_source_records(
+            [item.model_dump() for item in payload.sources],
+            previous=override_sources(session),
+        )
     except ValueError as exc:
         raise HTTPException(
             status_code=422,
