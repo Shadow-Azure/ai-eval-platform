@@ -71,3 +71,120 @@ def test_put_rejects_duplicate_or_empty_sources(client: TestClient) -> None:
     empty = {"sources": []}
     response = client.put("/api/v1/settings/dataset-image-sources", json=empty)
     assert response.status_code == 422
+
+
+# ---------------------------------------------------------------------------
+# #481: per-source pull credentials (stored server-side, never echoed)
+# ---------------------------------------------------------------------------
+
+
+def test_put_stores_auth_and_get_masks_the_password(
+    client: TestClient, configure_settings
+) -> None:
+    configure_settings(DATASET_IMAGE_REGISTRIES="docker.io")
+    payload = {
+        "sources": [
+            {
+                "name": "ACR",
+                "registry": "registry.example.cn",
+                "prefix": "",
+                "enabled": True,
+                "auth": {"username": "puller", "password": "secret-token"},
+            },
+        ]
+    }
+    saved = client.put("/api/v1/settings/dataset-image-sources", json=payload)
+    assert saved.status_code == 200, saved.text
+    body = saved.json()
+    acr = body["effective"][0]
+    assert acr["has_auth"] is True
+    assert acr["auth"] == {"username": "puller"}
+    assert "secret-token" not in saved.text
+
+    fetched = client.get("/api/v1/settings/dataset-image-sources")
+    assert fetched.status_code == 200
+    fetched_body = fetched.json()
+    assert "secret-token" not in fetched_body
+    assert fetched_body["effective"][0]["has_auth"] is True
+    assert fetched_body["effective"][0]["auth"] == {"username": "puller"}
+
+
+def test_put_blank_password_keeps_the_stored_secret(
+    client: TestClient, configure_settings
+) -> None:
+    configure_settings(DATASET_IMAGE_REGISTRIES="docker.io")
+    payload = {
+        "sources": [
+            {
+                "name": "ACR",
+                "registry": "registry.example.cn",
+                "auth": {"username": "puller", "password": "secret-token"},
+            },
+        ]
+    }
+    saved = client.put("/api/v1/settings/dataset-image-sources", json=payload)
+    assert saved.status_code == 200, saved.text
+
+    # The console re-sends the prefilled username with a blank password after
+    # an unrelated edit; the stored secret must survive the round trip.
+    edit = {
+        "sources": [
+            {
+                "name": "ACR",
+                "registry": "registry.example.cn",
+                "prefix": "",
+                "enabled": True,
+                "auth": {"username": "puller", "password": ""},
+            },
+        ]
+    }
+    updated = client.put("/api/v1/settings/dataset-image-sources", json=edit)
+    assert updated.status_code == 200, updated.text
+    assert updated.json()["effective"][0]["has_auth"] is True
+
+
+def test_put_auth_without_username_is_rejected(client: TestClient) -> None:
+    payload = {
+        "sources": [
+            {
+                "name": "ACR",
+                "registry": "registry.example.cn",
+                "auth": {"username": "", "password": "secret-token"},
+            },
+        ]
+    }
+    response = client.put("/api/v1/settings/dataset-image-sources", json=payload)
+    # Pydantic rejects the empty username before the service-level validation.
+    assert response.status_code == 422
+
+
+def test_put_null_auth_clears_stored_credentials(
+    client: TestClient, configure_settings
+) -> None:
+    configure_settings(DATASET_IMAGE_REGISTRIES="docker.io")
+    payload = {
+        "sources": [
+            {
+                "name": "ACR",
+                "registry": "registry.example.cn",
+                "auth": {"username": "puller", "password": "secret-token"},
+            },
+        ]
+    }
+    client.put("/api/v1/settings/dataset-image-sources", json=payload)
+    cleared = client.put(
+        "/api/v1/settings/dataset-image-sources",
+        json={
+            "sources": [
+                {
+                    "name": "ACR",
+                    "registry": "registry.example.cn",
+                    "prefix": "",
+                    "enabled": True,
+                    "auth": None,
+                },
+            ]
+        },
+    )
+    assert cleared.status_code == 200, cleared.text
+    assert cleared.json()["effective"][0]["has_auth"] is False

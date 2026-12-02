@@ -338,6 +338,13 @@ class DatasetImageArtifact(Base, TimestampMixin):
     cleanup_error: Mapped[str | None] = mapped_column(String(1000), nullable=True)
     prepared_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     last_checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # #481 progress observability: the worker's current phase for a claimed row
+    # ("pull" | "save" | "upload"), when that phase was last confirmed alive,
+    # and the bytes known so far (the growing tar during save/upload). All
+    # three are cleared when the attempt finishes.
+    stage: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    stage_updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    progress_bytes: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
 
     __table_args__ = (
         UniqueConstraint(

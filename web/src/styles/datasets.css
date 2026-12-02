@@ -1021,6 +1021,15 @@
   margin-bottom: 8px;
 }
 
+/* #481: per-source pull credentials (username + password, keep-on-blank). */
+.dataset-image-source-auth {
+  display: grid;
+  grid-template-columns: minmax(140px, 1fr) minmax(180px, 1.4fr) auto auto;
+  gap: 8px;
+  align-items: center;
+  margin-bottom: 8px;
+}
+
 /* Dataset-level token aggregate (M8-53 / issue #332). */
 
 .dataset-token-row {

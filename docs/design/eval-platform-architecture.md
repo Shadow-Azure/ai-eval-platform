@@ -215,6 +215,8 @@ Skill、Command 与 Subagent 统一归入可配置的 Agent 资产源。资产�
 
 镜像未全部就绪时，弹层显示 X/Y 就绪与逐镜像的 preparing、failed、missing 状态，自动把缺失或失败的镜像加入准备并轮询；全部就绪后自动继续进入上述异步启动并创建评测，不需要二次点击。等待发生在控制台弹层与预检，不在后台启动任务内，后台的 600 秒启动上限、1800 秒失联回收与 `image_not_ready` 终态语义保持不变，作为兜底。关闭等待弹层只停止自动继续，服务端镜像准备继续；重新打开时展示最新 readiness，不重复创建评测。镜像准备终态失败或镜像准备 Worker 离线时，弹层按镜像展示错误与重试、重新检查入口，不创建评测。该预检不改变镜像准备 Worker、镜像源与 OSS 分发、执行调度评分，也不改变同步或机器触发的启动契约。控制台内部接口为 `GET /api/v1/eval-templates/{template_id}/images`（会话只读）、`POST /api/v1/eval-templates/{template_id}/images/warmup` 与 `POST /api/v1/eval-templates/{template_id}/images/retry`（管理员）；三者只操作镜像准备账本，不创建 preparation 或 run。
 
+镜像准备 Worker 按配置的并发路数消费准备队列（`run_loop`），空闲槽位立即补任务，一批全部落空才按轮询间隔退避，周期清扫只在队列排空后执行。镜像源连续失败或超时达到阈值进入冷却窗口并被跳过（全部冷却时保留配置顺序兜底），单次 pull 超时可配置，同一源对瞬时错误先重试一次以复用 DinD 已下载的镜像层。镜像源可配置拉取认证（用户名与密码）：探测带 Basic 认证，pull 前经 `--password-stdin` 登录且 `DOCKER_CONFIG` 按线程隔离，API 回显只含 `has_auth` 与用户名；DinD 的可选 registry mirror 由 `IMAGE_PREP_DIND_REGISTRY_MIRROR` 注入。readiness 响应携带逐镜像阶段（pull、save、upload）、阶段确认时间与已知字节、队列 ETA（最近完成样本均值除以并发）与 worker 并发数；启动弹层与镜像准备卡片据此展示进度，文案与实际并发一致。
+
 启动在创建运行前解密保存的令牌，把它与其他上报字段一并传入既有 prepare/create 链路，从模板启动的评测在终态按 M9 #266/#341 outbox 上报 bad case；启用但配置不完整或密文无法解密时，同步启动在创建运行前返回 422，异步启动在快速受理阶段返回 422。带 `asset_override` 的机器触发沿用模板的上报语义，不自增开关也不做去重；自进化候选评测应使用未启用上报的模板，模板启用上报时带覆盖启动在响应 `warnings` 中提示一次。
 
 ## 6. 核心数据模型

@@ -344,6 +344,55 @@ def reap_stale_preparing(
     return int(result.rowcount or 0)
 
 
+ETA_SAMPLE_ROWS = 10
+
+
+def _queue_eta_seconds(
+    session: Session,
+    *,
+    remaining: int,
+    concurrency: int,
+) -> int | None:
+    """Rolling queue ETA (#481) from the most recent completed preparations.
+
+    The average wall-clock time between a row's claim and its ``prepared_at``
+    over the newest ready rows is the best per-image duration estimate the
+    ledger can offer without the worker pushing timings. Dividing by the
+    worker's lane count models the parallel refill; ``None`` when there is no
+    history (fresh deployment) or nothing is left to wait for.
+    """
+
+    if remaining <= 0:
+        return None
+    rows = session.execute(
+        select(
+            DatasetImageArtifact.claimed_at,
+            DatasetImageArtifact.prepared_at,
+        )
+        .where(
+            DatasetImageArtifact.tenant_id == _tenant_id(),
+            DatasetImageArtifact.status == "ready",
+            DatasetImageArtifact.claimed_at.is_not(None),
+            DatasetImageArtifact.prepared_at.is_not(None),
+        )
+        .order_by(DatasetImageArtifact.prepared_at.desc())
+        .limit(ETA_SAMPLE_ROWS)
+    ).all()
+    durations = []
+    for claimed_at, prepared_at in rows:
+        claimed = _as_utc(claimed_at)
+        prepared = _as_utc(prepared_at)
+        if claimed is None or prepared is None:
+            continue
+        seconds = (prepared - claimed).total_seconds()
+        if seconds > 0:
+            durations.append(seconds)
+    if not durations:
+        return None
+    average = sum(durations) / len(durations)
+    return int(average * remaining / max(1, concurrency))
+
+
 def readiness(
     session: Session,
     images,
@@ -439,6 +488,12 @@ def readiness(
     missing_count = sum(1 for row in rows if row.status == "missing")
     cleanup_failed_count = sum(1 for row in rows if row.local_cleanup == "failed")
     total = len(rows)
+    worker = image_prep_health(session, settings, now)
+    eta_seconds = _queue_eta_seconds(
+        session,
+        remaining=preparing_count,
+        concurrency=int(worker.get("concurrency") or 1),
+    )
     if recheck:
         checked_at = now
     else:
@@ -462,7 +517,12 @@ def readiness(
         "missing_count": missing_count,
         "cleanup_failed_count": cleanup_failed_count,
         "enqueued_count": enqueued_count,
-        "worker": image_prep_health(session, settings, now),
+        # #481: the running worker's lane count plus a rolling queue ETA, so
+        # the console can say "并发 N 路 · 预计剩余 ~X 分钟" instead of the
+        # stale "串行处理" copy.
+        "concurrency": int(worker.get("concurrency") or 1),
+        "eta_seconds": eta_seconds,
+        "worker": worker,
         "images": [
             {
                 "image": row.image_ref,
@@ -474,6 +534,11 @@ def readiness(
                     if row.status == "preparing"
                     else row.status
                 ),
+                # #481: live preparation stage ("pull" | "save" | "upload"),
+                # when it was last confirmed alive, and the bytes known so far.
+                "stage": row.stage,
+                "stage_updated_at": _iso(row.stage_updated_at),
+                "progress_bytes": row.progress_bytes,
                 "object_key": row.object_key,
                 "size_bytes": row.size_bytes,
                 "source": row.source,

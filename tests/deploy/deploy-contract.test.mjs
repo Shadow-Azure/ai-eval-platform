@@ -86,10 +86,35 @@ test("image-prep profile survives deploys and is isolated from the app network",
   assert.ok(imagePrep.includes("DOCKER_HOST: tcp://image-prep-dind:2375"));
   assert.ok(imagePrep.includes("DATASET_IMAGE_PREP_HEARTBEAT_TIMEOUT_SECONDS"));
   // M8 (#439): pull-layer parallelism and image-level concurrency are part of
-  // the deployed image-prep contract, not only a code default.
-  assert.ok(dind.includes("--max-concurrent-downloads=${IMAGE_PREP_DIND_MAX_CONCURRENT_DOWNLOADS:-8}"));
+  // the deployed image-prep contract, not only a code default. #481 moves the
+  // DinD flags into a container-shell entrypoint so the optional registry
+  // mirror flag is appended only when its variable is non-empty.
+  assert.ok(
+    dind.includes(
+      "--max-concurrent-downloads=$${IMAGE_PREP_DIND_MAX_CONCURRENT_DOWNLOADS:-8}",
+    ),
+  );
+  assert.ok(
+    dind.includes(
+      "IMAGE_PREP_DIND_REGISTRY_MIRROR: ${IMAGE_PREP_DIND_REGISTRY_MIRROR:-}",
+    ),
+    "DinD must expose the optional registry mirror knob",
+  );
+  assert.ok(
+    dind.includes(
+      "$${IMAGE_PREP_DIND_REGISTRY_MIRROR:+--registry-mirror=$$IMAGE_PREP_DIND_REGISTRY_MIRROR}",
+    ),
+    "the mirror flag must be appended only when the mirror is configured",
+  );
   assert.ok(imagePrep.includes("DATASET_IMAGE_PREP_CONCURRENCY: ${DATASET_IMAGE_PREP_CONCURRENCY:-2}"));
   assert.ok(imagePrep.includes("DATASET_IMAGE_PREP_SOURCE_PROBE_ENABLED: ${DATASET_IMAGE_PREP_SOURCE_PROBE_ENABLED:-true}"));
+  // #481 acceleration knobs: per-source pull budget, same-source retry,
+  // circuit breaker cooldown and the live stage/ETA plumbing.
+  assert.ok(imagePrep.includes("DATASET_IMAGE_PREP_PULL_TIMEOUT_SECONDS: ${DATASET_IMAGE_PREP_PULL_TIMEOUT_SECONDS:-1800}"));
+  assert.ok(imagePrep.includes("DATASET_IMAGE_PREP_PULL_ATTEMPTS_PER_SOURCE: ${DATASET_IMAGE_PREP_PULL_ATTEMPTS_PER_SOURCE:-2}"));
+  assert.ok(imagePrep.includes("DATASET_IMAGE_PREP_SOURCE_FAILURE_THRESHOLD: ${DATASET_IMAGE_PREP_SOURCE_FAILURE_THRESHOLD:-2}"));
+  assert.ok(imagePrep.includes("DATASET_IMAGE_PREP_SOURCE_COOLDOWN_SECONDS: ${DATASET_IMAGE_PREP_SOURCE_COOLDOWN_SECONDS:-600}"));
+  assert.ok(imagePrep.includes("DATASET_IMAGE_PREP_PROGRESS_INTERVAL_SECONDS: ${DATASET_IMAGE_PREP_PROGRESS_INTERVAL_SECONDS:-10}"));
 });
 
 test("deploy updates image-prep only when no preparation is actively claimed", () => {

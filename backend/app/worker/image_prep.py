@@ -9,6 +9,14 @@ temporary tarball a concurrent save is writing. Startup and periodic sweeps
 clear residue left by an interrupted process. Exceptions are caught per task so
 one bad image never stops the loop.
 
+#481: the main loop is ``run_loop()``, refactored to keep every configured lane
+busy whenever a slot frees up — the previous ``idle`` flag let one long pull
+starve the whole queue. The executor, clock, sleep and stop predicate are
+injectable so the refill behaviour has deterministic unit tests. A
+``StageProgress`` reporter persists the claimed row's live stage/bytes and a
+refresh thread keeps ``stage_updated_at`` warm during multi-minute pulls, so
+the launch modal can render real progress instead of a frozen counter.
+
 A daemon thread refreshes the healthcheck file every ``HEARTBEAT_INTERVAL``
 seconds. A single pull can take minutes, so writing the heartbeat only between
 passes would let the container healthcheck go stale mid-pull.
@@ -21,11 +29,15 @@ import signal
 import threading
 import time
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from datetime import UTC, datetime
 from pathlib import Path
 from types import FrameType
 
+from sqlalchemy import update
+
 from ..config import get_settings
 from ..db import SessionLocal
+from ..models import DatasetImageArtifact
 from ..services.dataset_image_prep import (
     DockerCliImagePreparer,
     PrepareOutcome,
@@ -37,6 +49,7 @@ from ..services.image_prep_health import record_image_prep_heartbeat
 SWEEP_INTERVAL_SECONDS = 600.0
 HEARTBEAT_INTERVAL_SECONDS = 10.0
 DB_HEARTBEAT_INTERVAL_SECONDS = 30.0
+DEFAULT_STAGE_INTERVAL_SECONDS = 10.0
 
 _STOP = False
 
@@ -92,7 +105,7 @@ def write_db_heartbeat() -> None:
 
     try:
         with SessionLocal() as session:
-            record_image_prep_heartbeat(session)
+            record_image_prep_heartbeat(session, concurrency=None)
     except Exception as exc:  # pragma: no cover - retried every interval
         print(f"image-prep: db heartbeat failed: {exc}", flush=True)
 
@@ -153,11 +166,137 @@ def preparation_concurrency(settings) -> int:
     return max(1, min(4, int(raw)))
 
 
+class StageProgress:
+    """Persist the claimed row's live preparation stage for the readiness UI.
+
+    ``prepare_one`` invokes this synchronously at stage boundaries and, during
+    the save stage, for every exported chunk. Writes are throttled to one
+    commit per ``interval`` seconds unless the stage itself changes, so a
+    multi-GB export does not hammer the database. The shared row/session mean
+    ``prepare_one``'s final cleanup (which clears the stage) always wins.
+    """
+
+    def __init__(
+        self,
+        session,
+        row,
+        *,
+        interval: float = DEFAULT_STAGE_INTERVAL_SECONDS,
+        clock=time.monotonic,
+    ) -> None:
+        self._session = session
+        self._row = row
+        self._interval = max(0.0, float(interval))
+        self._clock = clock
+        self._stage: str | None = None
+        self._last_write: float | None = None
+
+    def __call__(self, stage: str, bytes_done: int | None) -> None:
+        now = self._clock()
+        changed = stage != self._stage
+        if (
+            not changed
+            and self._last_write is not None
+            and now - self._last_write < self._interval
+        ):
+            return
+        self._stage = stage
+        self._last_write = now
+        self._row.stage = stage
+        self._row.stage_updated_at = datetime.now(UTC)
+        self._row.progress_bytes = bytes_done
+        try:
+            self._session.commit()
+        except Exception as exc:  # progress is best-effort, never fatal
+            print(f"image-prep: stage write failed: {exc}", flush=True)
+            self._session.rollback()
+
+
+def _stage_progress_factory(settings):
+    """Build the per-attempt progress reporter for ``prepare_one``."""
+
+    interval = max(
+        2.0,
+        float(
+            getattr(
+                settings,
+                "dataset_image_prep_progress_interval_seconds",
+                DEFAULT_STAGE_INTERVAL_SECONDS,
+            )
+            or DEFAULT_STAGE_INTERVAL_SECONDS,
+        ),
+    )
+
+    def factory(session, row) -> StageProgress:
+        return StageProgress(session, row, interval=interval)
+
+    return factory
+
+
+def refresh_stage_heartbeats() -> int:
+    """Keep claimed rows' ``stage_updated_at`` warm while long pulls run.
+
+    ``StageProgress`` only writes at stage boundaries, so a 30-minute pull
+    would otherwise look stale. This bulk refresh (own short session) touches
+    every claimed row with an active stage; the readiness UI flags rows whose
+    ``stage_updated_at`` is much older than the worker's interval.
+    """
+
+    try:
+        with SessionLocal() as session:
+            result = session.execute(
+                update(DatasetImageArtifact)
+                .where(
+                    DatasetImageArtifact.status == "preparing",
+                    DatasetImageArtifact.claimed_at.is_not(None),
+                    DatasetImageArtifact.stage.is_not(None),
+                )
+                .values(stage_updated_at=datetime.now(UTC))
+                .execution_options(synchronize_session=False)
+            )
+            session.commit()
+            return int(result.rowcount or 0)
+    except Exception as exc:  # pragma: no cover - retried every interval
+        print(f"image-prep: stage refresh failed: {exc}", flush=True)
+        return 0
+
+
+def stage_refresh_loop(
+    stop: threading.Event,
+    *,
+    interval: float = DEFAULT_STAGE_INTERVAL_SECONDS,
+) -> None:
+    while not stop.wait(max(1.0, float(interval))):
+        refresh_stage_heartbeats()
+
+
+def start_stage_refresh(
+    *,
+    interval: float = DEFAULT_STAGE_INTERVAL_SECONDS,
+) -> tuple[threading.Thread, threading.Event]:
+    stop = threading.Event()
+    thread = threading.Thread(
+        target=stage_refresh_loop,
+        args=(stop,),
+        kwargs={"interval": interval},
+        name="image-prep-stage-refresh",
+        daemon=True,
+    )
+    thread.start()
+    return thread, stop
+
+
 def _prepare_task(settings, docker) -> PrepareOutcome:
     """One preparation attempt with its own DB session (pool worker)."""
 
+    progress_factory = _stage_progress_factory(settings)
     with SessionLocal() as session:
-        return prepare_one(session, settings, docker=docker)
+        return prepare_one(
+            session,
+            settings,
+            docker=docker,
+            progress_factory=progress_factory,
+        )
 
 
 def log_prepare_outcome(outcome: PrepareOutcome) -> None:
@@ -211,6 +350,63 @@ def _handle_finished(future: Future) -> bool:
     return bool(outcome.claimed)
 
 
+def run_loop(
+    settings,
+    docker,
+    *,
+    pool,
+    should_stop,
+    poll_seconds: float,
+    concurrency: int,
+    sweep_interval: float = SWEEP_INTERVAL_SECONDS,
+    clock=time.monotonic,
+    sleep=time.sleep,
+    sweeper=None,
+) -> None:
+    """Consume the preparation queue until ``should_stop`` turns true.
+
+    #481 refill contract: while a lane is idle and a sweep is not due, submit a
+    replacement task immediately — the previous ``idle`` flag stopped refilling
+    after a batch that mixed long pulls with empty claims, so one slow source
+    starved the other lanes and the whole queue behind them. A batch that finds
+    nothing to claim (empty queue) paces its replacement at ``poll_seconds``
+    instead of hot-claiming the database.
+
+    The sweep only runs when ``pending`` is empty (drain first), so it can
+    never delete a temporary tarball a concurrent save is writing; a
+    continuously busy queue is swept as soon as it drains. ``pool``,
+    ``should_stop``, ``clock``, ``sleep`` and ``sweeper`` are injectable for
+    deterministic tests.
+    """
+
+    drain = sweeper or run_sweep
+    pending: set[Future] = set()
+    next_sweep = clock() + sweep_interval
+    while not should_stop():
+        sweep_due = clock() >= next_sweep
+        if sweep_due and not pending:
+            drain(settings, docker)
+            next_sweep = clock() + sweep_interval
+            continue
+        if not sweep_due:
+            while len(pending) < concurrency and not should_stop():
+                pending.add(pool.submit(_prepare_task, settings, docker))
+        if not pending:
+            sleep(poll_seconds)
+            continue
+        done, pending = wait(
+            pending, timeout=poll_seconds, return_when=FIRST_COMPLETED
+        )
+        claimed_any = False
+        for future in done:
+            claimed_any = _handle_finished(future) or claimed_any
+        if done and not claimed_any:
+            # The freshest claim pass found an empty queue. Pace the next
+            # refill at the poll interval; lanes still in flight keep running
+            # and a batch that does claim work skips this sleep entirely.
+            sleep(poll_seconds)
+
+
 def main() -> int:
     settings = get_settings()
     signal.signal(signal.SIGTERM, _handle_signal)
@@ -236,6 +432,19 @@ def main() -> int:
 
     heartbeat_thread, heartbeat_stop = start_heartbeat(heartbeat)
     db_heartbeat_thread, db_heartbeat_stop = start_db_heartbeat()
+    stage_thread, stage_stop = start_stage_refresh(
+        interval=max(
+            2.0,
+            float(
+                getattr(
+                    settings,
+                    "dataset_image_prep_progress_interval_seconds",
+                    DEFAULT_STAGE_INTERVAL_SECONDS,
+                )
+                or DEFAULT_STAGE_INTERVAL_SECONDS,
+            ),
+        )
+    )
     # Make the worker visible to the launch gate immediately, before the first
     # (potentially multi-minute) pull starts.
     write_db_heartbeat()
@@ -245,54 +454,20 @@ def main() -> int:
         # Clear whatever a previous process left before claiming new work. The
         # startup sweep also reclaims preparing rows whose worker was killed.
         run_sweep(settings, docker, startup=True)
-        last_sweep = time.monotonic()
-
         with ThreadPoolExecutor(
             max_workers=concurrency, thread_name_prefix="image-prep"
         ) as pool:
-            pending: set[Future] = set()
-            idle = False
-            while not _STOP:
-                # Once a periodic sweep is due, stop submitting new tasks and
-                # let the active ones finish first. A sweep with no active task
-                # cannot delete a tarball another task is still writing, and a
-                # continuously busy queue still gets swept between batches.
-                sweep_due = time.monotonic() - last_sweep >= SWEEP_INTERVAL_SECONDS
-                if not sweep_due and not idle:
-                    while len(pending) < concurrency and not _STOP:
-                        pending.add(pool.submit(_prepare_task, settings, docker))
-                if not pending:
-                    if sweep_due:
-                        run_sweep(settings, docker)
-                        last_sweep = time.monotonic()
-                        continue
-                    # The queue was empty (or the sweep just ran): poll again
-                    # after the normal interval instead of spinning.
-                    time.sleep(poll_seconds)
-                    idle = False
-                    continue
-                done, pending = wait(
-                    pending, timeout=poll_seconds, return_when=FIRST_COMPLETED
-                )
-                claimed_any = False
-                for future in done:
-                    claimed_any = _handle_finished(future) or claimed_any
-                if not done:
-                    # A long pull is still active; keep waiting without
-                    # submitting replacement tasks that only find an empty queue.
-                    continue
-                if claimed_any:
-                    idle = False
-                elif pending:
-                    # Some work is still running but this batch found nothing
-                    # new; stop refilling empty slots until a task finishes.
-                    idle = True
-                else:
-                    idle = False
-                if not pending and sweep_due:
-                    run_sweep(settings, docker)
-                    last_sweep = time.monotonic()
+            run_loop(
+                settings,
+                docker,
+                pool=pool,
+                should_stop=lambda: _STOP,
+                poll_seconds=poll_seconds,
+                concurrency=concurrency,
+            )
     finally:
+        stage_stop.set()
+        stage_thread.join(timeout=5.0)
         heartbeat_stop.set()
         heartbeat_thread.join(timeout=max(1.0, poll_seconds + 1.0))
         write_heartbeat(heartbeat)

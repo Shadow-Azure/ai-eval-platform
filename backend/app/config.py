@@ -179,6 +179,21 @@ class Settings(BaseSettings):
     # "image prep service is not running" instead of an endless preparing 409.
     dataset_image_prep_heartbeat_timeout_seconds: int = 120
     dataset_image_prep_max_attempts: int = 3
+    # #481 acceleration knobs. A single slow/broken source used to burn the
+    # full pull timeout on every image; the per-source timeout is configurable
+    # and one transient failure (timeout/EOF/reset) retries the same source
+    # first because the DinD daemon keeps completed layers and a retry resumes
+    # from them instead of starting the next source from scratch.
+    dataset_image_prep_pull_timeout_seconds: float = 1800.0
+    dataset_image_prep_pull_attempts_per_source: int = 2
+    # Circuit breaker: after this many consecutive failed pulls a source is
+    # skipped for the cooldown window (all sources cooling falls back to the
+    # configured order so the queue can never starve).
+    dataset_image_prep_source_failure_threshold: int = 2
+    dataset_image_prep_source_cooldown_seconds: float = 600.0
+    # The claimed row's ``stage_updated_at`` is refreshed at least this often
+    # while the worker is alive; the readiness UI flags older values as stale.
+    dataset_image_prep_progress_interval_seconds: float = 10.0
     # A preparing row whose ``next_attempt_at`` has been due for this long was
     # enqueued while no worker was claiming rows (profile not started or the
     # worker crashed before its claim). The API reaper turns it into a visible

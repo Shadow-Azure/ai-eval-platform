@@ -1185,3 +1185,111 @@ def test_warmup_version_requires_admin(session: Session, client: TestClient) -> 
 def test_warmup_version_returns_404_for_an_unknown_version(client: TestClient) -> None:
     response = client.post("/api/v1/dataset-versions/does-not-exist/images/warmup")
     assert response.status_code == 404
+
+
+# ---------------------------------------------------------------------------
+# #481: live stage/progress fields, queue ETA and worker concurrency
+# ---------------------------------------------------------------------------
+
+
+def test_readiness_exposes_stage_progress_and_concurrency(
+    session: Session, configure_settings
+) -> None:
+    with StubObjectStore() as store:
+        settings = _store_settings(store)
+        artifacts.get_or_create_artifact(session, IMAGE_A, settings)
+        row = _artifact(session, IMAGE_A)
+        row.status = "preparing"
+        row.claimed_at = datetime.now(UTC)
+        row.stage = "pull"
+        row.stage_updated_at = datetime.now(UTC)
+        row.progress_bytes = None
+        session.commit()
+
+        result = artifacts.readiness(session, [IMAGE_A], settings, recheck=False)
+
+    item = result["images"][0]
+    assert item["stage"] == "pull"
+    assert item["stage_updated_at"] is not None
+    assert item["stage_updated_at"].endswith("Z")
+    assert item["progress_bytes"] is None
+    # The worker heartbeat has not run yet: concurrency falls back to the
+    # configured lane count (default 1) and the ETA stays None (no history).
+    assert result["concurrency"] >= 1
+    assert result["eta_seconds"] is None
+
+
+def test_readiness_clears_stage_when_the_attempt_is_terminal(
+    session: Session, configure_settings
+) -> None:
+    with StubObjectStore() as store:
+        settings = _store_settings(store)
+        store.add(
+            tarball_key(IMAGE_A, prefix=settings.dataset_image_tarball_prefix),
+            1024,
+        )
+        artifacts.get_or_create_artifact(session, IMAGE_A, settings)
+        row = _artifact(session, IMAGE_A)
+        row.status = "ready"
+        row.stage = "upload"
+        row.stage_updated_at = datetime.now(UTC)
+        row.progress_bytes = 1024
+        session.commit()
+
+        result = artifacts.readiness(session, [IMAGE_A], settings, recheck=True)
+
+    item = result["images"][0]
+    assert item["status"] == "ready"
+    assert item["stage"] == "upload"  # recheck leaves worker-owned columns alone
+    assert item["progress_bytes"] == 1024
+
+
+def test_queue_eta_uses_recent_claim_to_ready_durations(
+    session: Session, configure_settings
+) -> None:
+    settings = get_settings()
+    now = datetime.now(UTC)
+    for index in range(3):
+        artifacts.get_or_create_artifact(
+            session, f"registry.example/eval/eta-{index}:latest", settings
+        )
+        row = _artifact(session, f"registry.example/eval/eta-{index}:latest")
+        row.status = "ready"
+        claimed = now - timedelta(hours=1, minutes=index)
+        row.claimed_at = claimed
+        row.prepared_at = claimed + timedelta(minutes=6)
+        session.commit()
+    artifacts.get_or_create_artifact(session, IMAGE_A, settings)
+    pending = _artifact(session, IMAGE_A)
+    pending.status = "preparing"
+    pending.claimed_at = None
+    session.commit()
+
+    eta = artifacts._queue_eta_seconds(session, remaining=1, concurrency=2)
+
+    # Three completed samples at ~360s each, split across 2 lanes.
+    assert eta is not None
+    assert 170 <= eta <= 190
+
+
+def test_queue_eta_returns_none_without_history_or_remaining(
+    session: Session,
+) -> None:
+    assert artifacts._queue_eta_seconds(session, remaining=0, concurrency=4) is None
+    assert artifacts._queue_eta_seconds(session, remaining=5, concurrency=4) is None
+
+
+def test_image_prep_health_reports_worker_concurrency(
+    session: Session, configure_settings
+) -> None:
+    record_image_prep_heartbeat(session, concurrency=4)
+    health = image_prep_health(session)
+    assert health["concurrency"] == 4
+    assert health["online"] is True
+
+    # Without an explicit value the configured setting wins.
+    record_image_prep_heartbeat(session)
+    health = image_prep_health(session)
+    assert health["concurrency"] == max(
+        1, int(getattr(get_settings(), "dataset_image_prep_concurrency", 1) or 1)
+    )

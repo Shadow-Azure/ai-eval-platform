@@ -15,8 +15,10 @@ the resolved per-case image and how to surface the report.
 
 from __future__ import annotations
 
+import base64
 import re
 import threading
+import time
 from collections.abc import Iterable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -58,6 +60,23 @@ class DatasetImageUnavailable(Exception):
 
 
 @dataclass(frozen=True)
+class RegistryAuth:
+    """Optional pull credentials for one source (#481).
+
+    Stored with the source override so authenticated registries (Aliyun ACR,
+    1ms.run, a private pull-through cache) can serve images. Only ever leaves
+    the process through persistence; API views use ``RegistrySource.public_dict``
+    which reports ``has_auth`` instead of echoing the secret.
+    """
+
+    username: str
+    password: str
+
+    def as_dict(self) -> dict[str, str]:
+        return {"username": self.username, "password": self.password}
+
+
+@dataclass(frozen=True)
 class RegistrySource:
     """One ordered public registry source.
 
@@ -70,6 +89,7 @@ class RegistrySource:
     registry: str
     prefix: str = ""
     enabled: bool = True
+    auth: RegistryAuth | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -77,7 +97,26 @@ class RegistrySource:
             "registry": self.registry,
             "prefix": self.prefix,
             "enabled": self.enabled,
+            "auth": self.auth.as_dict() if self.auth else None,
         }
+
+    def public_dict(self) -> dict[str, Any]:
+        """API-safe view: ``has_auth`` plus the stored username, no password.
+
+        Returning the username lets the console prefill the edit form; an empty
+        password on save then keeps the stored secret for that source name.
+        """
+
+        data = {
+            "name": self.name,
+            "registry": self.registry,
+            "prefix": self.prefix,
+            "enabled": self.enabled,
+            "has_auth": self.auth is not None,
+        }
+        if self.auth is not None:
+            data["auth"] = {"username": self.auth.username}
+        return data
 
 
 @dataclass
@@ -120,8 +159,13 @@ class ImageProbe:
 # TTFB, while a real pull measures bytes/second; keeping both lets the worker
 # demote a source that answers quickly but transfers slowly. The state is
 # intentionally per-process: a restart starts a fresh measurement window.
+# #481: consecutive failures also trip a cooldown (circuit breaker) so a slow
+# or broken source stops burning the per-image pull budget on every attempt.
 _SOURCE_STATS_LOCK = threading.Lock()
 _SOURCE_STATS: dict[str, dict[str, Any]] = {}
+
+DEFAULT_SOURCE_FAILURE_THRESHOLD = 2
+DEFAULT_SOURCE_COOLDOWN_SECONDS = 600.0
 
 
 def reset_source_stats() -> None:
@@ -142,12 +186,22 @@ def record_source_result(
     seconds: float,
     bytes_transferred: int,
     success: bool,
+    failure_threshold: int = DEFAULT_SOURCE_FAILURE_THRESHOLD,
+    cooldown_seconds: float = DEFAULT_SOURCE_COOLDOWN_SECONDS,
+    now: float | None = None,
 ) -> None:
-    """Record one completed pull attempt for source ordering."""
+    """Record one completed pull attempt for source ordering and cooldown.
+
+    ``failure_threshold`` consecutive failed attempts put the source into a
+    ``cooldown_seconds`` window (a success resets both). The window is wall
+    clock so it survives across ``prepare_one`` calls; ``now`` is injectable
+    for tests.
+    """
 
     key = (name or "").strip()
     if not key:
         return
+    moment = time.time() if now is None else float(now)
     with _SOURCE_STATS_LOCK:
         entry = _SOURCE_STATS.setdefault(
             key,
@@ -156,14 +210,37 @@ def record_source_result(
                 "failures": 0,
                 "total_seconds": 0.0,
                 "total_bytes": 0,
+                "consecutive_failures": 0,
+                "cooldown_until": 0.0,
             },
         )
         if success:
             entry["successes"] = int(entry["successes"]) + 1
             entry["total_seconds"] = float(entry["total_seconds"]) + max(0.0, seconds)
             entry["total_bytes"] = int(entry["total_bytes"]) + max(0, bytes_transferred)
+            entry["consecutive_failures"] = 0
+            entry["cooldown_until"] = 0.0
         else:
             entry["failures"] = int(entry["failures"]) + 1
+            consecutive = int(entry.get("consecutive_failures") or 0) + 1
+            entry["consecutive_failures"] = consecutive
+            if max(1, int(failure_threshold)) <= consecutive:
+                entry["cooldown_until"] = moment + max(0.0, float(cooldown_seconds))
+
+
+def cooling_source_names(
+    stats: Mapping[str, Mapping[str, Any]] | None = None,
+    *,
+    now: float | None = None,
+) -> set[str]:
+    """Names of sources currently inside their failure cooldown window."""
+
+    moment = time.time() if now is None else float(now)
+    return {
+        name
+        for name, entry in (stats or {}).items()
+        if float(entry.get("cooldown_until") or 0.0) > moment
+    }
 
 
 def _source_rank(probe: SourceProbe, stats: Mapping[str, Mapping[str, Any]] | None):
@@ -285,8 +362,41 @@ def configured_sources(settings: Settings | None = None) -> list[RegistrySource]
     return sources
 
 
-def source_from_mapping(raw: Mapping[str, Any]) -> RegistrySource:
-    """Normalize one API/DB source record and validate its registry shape."""
+def _auth_from_mapping(raw: Mapping[str, Any]) -> RegistryAuth | None:
+    """Parse the optional ``auth`` object of one source record.
+
+    An absent/empty ``auth`` key means "no credentials". A non-empty object
+    requires a username; an empty password is only allowed when the caller
+    inherits the previously stored secret (``parse_source_records``).
+    """
+
+    auth_raw = raw.get("auth")
+    if auth_raw is None:
+        return None
+    if not isinstance(auth_raw, Mapping):
+        raise ValueError("auth 必须是包含 username/password 的对象")
+    username = str(auth_raw.get("username") or "").strip()
+    password = str(auth_raw.get("password") or "")
+    if not auth_raw:
+        return None
+    if not username:
+        raise ValueError("配置了认证的镜像源必须提供 username")
+    if len(username) > 200 or len(password) > 500:
+        raise ValueError("镜像源认证用户名/密码过长")
+    return RegistryAuth(username=username, password=password)
+
+
+def source_from_mapping(
+    raw: Mapping[str, Any],
+    *,
+    previous: Mapping[str, RegistrySource] | None = None,
+) -> RegistrySource:
+    """Normalize one API/DB source record and validate its registry shape.
+
+    ``previous`` maps source name to the currently stored record so an update
+    that leaves ``auth.password`` empty keeps the stored secret instead of
+    silently dropping it (the API never echoes passwords back).
+    """
 
     name = str(raw.get("name") or "").strip()
     registry_raw = str(raw.get("registry") or "").strip()
@@ -299,10 +409,28 @@ def source_from_mapping(raw: Mapping[str, Any]) -> RegistrySource:
     parsed = parse_registry_source(registry_raw if not prefix else f"{registry_raw}/{prefix}")
     if parsed is None:
         raise ValueError(f"registry 格式非法：{registry_raw}")
-    return RegistrySource(name=name[:200], registry=parsed.registry, prefix=parsed.prefix, enabled=enabled)
+    auth = _auth_from_mapping(raw)
+    if auth is not None and not auth.password:
+        stored = (previous or {}).get(name)
+        if stored is not None and stored.auth is not None and stored.auth.username == auth.username:
+            auth = RegistryAuth(username=auth.username, password=stored.auth.password)
+        else:
+            raise ValueError(f"镜像源 {name} 的认证密码为空且无法继承已保存的凭据")
+    return RegistrySource(
+        name=name[:200],
+        registry=parsed.registry,
+        prefix=parsed.prefix,
+        enabled=enabled,
+        auth=auth,
+    )
 
 
-def parse_source_records(records: Any) -> list[RegistrySource]:
+def parse_source_records(
+    records: Any,
+    *,
+    previous: Iterable[RegistrySource] | None = None,
+) -> list[RegistrySource]:
+    previous_by_name = {source.name: source for source in previous or []}
     if not isinstance(records, list):
         raise ValueError("sources 必须是数组")
     if not records:
@@ -314,7 +442,7 @@ def parse_source_records(records: Any) -> list[RegistrySource]:
     for item in records:
         if not isinstance(item, Mapping):
             raise ValueError("每个镜像源必须是对象")
-        source = source_from_mapping(item)
+        source = source_from_mapping(item, previous=previous_by_name)
         key = (source.registry, source.prefix)
         if key in seen:
             raise ValueError(f"重复的 registry/namespace：{source.registry}/{source.prefix}".rstrip("/"))
@@ -370,15 +498,15 @@ def sources_view(
     row = override_row(session, tenant_id)
     return {
         "defaults": [
-            {**source.as_dict(), "is_default": True}
+            {**source.public_dict(), "is_default": True}
             for source in defaults
         ],
         "override": [
-            {**source.as_dict(), "is_default": (source.registry, source.prefix) in default_keys}
+            {**source.public_dict(), "is_default": (source.registry, source.prefix) in default_keys}
             for source in override or []
         ],
         "effective": [
-            {**source.as_dict(), "is_default": (source.registry, source.prefix) in default_keys}
+            {**source.public_dict(), "is_default": (source.registry, source.prefix) in default_keys}
             for source in effective
         ],
         "using_override": override is not None,
@@ -543,7 +671,14 @@ def probe_source(
             ),
             "User-Agent": "ai-eval-platform-dataset-image-probe",
         }
-        if source.registry in _DOCKER_HUB_HOSTS or source.registry == "registry-1.docker.io":
+        if source.auth is not None:
+            # #481: configured pull credentials beat the anonymous Docker Hub
+            # token flow; registry-1.docker.io also accepts HTTP Basic.
+            token = base64.b64encode(
+                f"{source.auth.username}:{source.auth.password}".encode("utf-8")
+            ).decode("ascii")
+            headers["Authorization"] = f"Basic {token}"
+        elif source.registry in _DOCKER_HUB_HOSTS or source.registry == "registry-1.docker.io":
             token = _docker_hub_token(client, repository, timeout)
             if token:
                 headers["Authorization"] = f"Bearer {token}"
@@ -602,6 +737,7 @@ def order_sources_by_health(
     timeout: float,
     concurrency: int = 8,
     stats: Mapping[str, Mapping[str, Any]] | None = None,
+    now: float | None = None,
 ) -> SourceOrdering:
     """Order sources by a manifest probe of the image about to be pulled.
 
@@ -609,14 +745,28 @@ def order_sources_by_health(
     answer 200 are tried first, ranked by measured success rate and throughput
     when ``stats`` has history, then by TTFB; transient probe errors follow as
     fallbacks because the probe may be a false negative. Sources that explicitly
-    do not carry the image (404, auth, rate limit) are skipped. If every source
-    is unusable the configured order is kept as a fallback so a transient probe
-    outage never produces "no candidates".
+    do not carry the image (404, auth, rate limit) are skipped. #481: sources
+    inside their failure cooldown are skipped as well, and if every source is
+    cooling the configured order is kept so the queue can never starve.
     """
 
     enabled = [source for source in sources or [] if source.enabled]
     if len(enabled) <= 1:
         return SourceOrdering(sources=enabled)
+    cooling = {
+        name
+        for name in cooling_source_names(stats, now=now)
+        if any(source.name == name for source in enabled)
+    }
+    if cooling and len(cooling) == len(enabled):
+        # Every source is cooling: keep the configured order without probing
+        # (probes would only burn their timeout) so the queue can never starve
+        # behind a blanket cooldown.
+        return SourceOrdering(
+            sources=enabled, probes=[], skipped=sorted(cooling), fallback=True
+        )
+    if cooling:
+        enabled = [source for source in enabled if source.name not in cooling]
     workers = max(1, min(32, int(concurrency or 1), len(enabled)))
     with ThreadPoolExecutor(max_workers=workers) as pool:
         probes = list(
@@ -644,6 +794,8 @@ def order_sources_by_health(
     ]
     ordered = [probe.source for probe in (*found, *transient)]
     skipped = [probe.source.name for probe in unusable]
+    if cooling:
+        skipped = [*skipped, *sorted(cooling)]
     if not ordered:
         return SourceOrdering(
             sources=enabled, probes=probes, skipped=skipped, fallback=True

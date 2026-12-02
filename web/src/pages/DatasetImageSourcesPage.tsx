@@ -56,6 +56,25 @@ export function DatasetImageSourcesPage() {
     update(next);
   }
 
+  function updateAuth(index: number, patch: { username?: string; password?: string }) {
+    const source = sources[index];
+    const next = [...sources];
+    next[index] = {
+      ...source,
+      auth: {
+        username: patch.username ?? source.auth?.username ?? "",
+        password: patch.password ?? source.auth?.password ?? "",
+      },
+    };
+    update(next);
+  }
+
+  function clearAuth(index: number) {
+    const next = [...sources];
+    next[index] = { ...sources[index], auth: null };
+    update(next);
+  }
+
   async function save() {
     setSaving(true);
     setError(null);
@@ -172,7 +191,8 @@ export function DatasetImageSourcesPage() {
         }
       >
         <Text type="secondary">
-          全部不可用会阻断数据集版本；公开源只读，不支持私有 registry 认证。
+          支持为单个源配置拉取认证（用户名 + 密码，用于 ACR、1ms.run 等需要认证的源）；
+          编辑时密码留空表示保持已保存的凭据。
         </Text>
         <div className="dataset-image-source-list">
           {sources.length === 0 ? <Empty description="还没有镜像源" /> : null}
@@ -214,6 +234,33 @@ export function DatasetImageSourcesPage() {
                     placeholder="可选 namespace"
                     aria-label="namespace"
                   />
+                </div>
+                <div className="dataset-image-source-auth">
+                  <Input
+                    value={source.auth?.username ?? ""}
+                    onChange={(event) => updateAuth(index, { username: event.target.value })}
+                    placeholder="认证用户名（可选）"
+                    aria-label="认证用户名"
+                  />
+                  <Input.Password
+                    value={source.auth?.password ?? ""}
+                    onChange={(event) => updateAuth(index, { password: event.target.value })}
+                    placeholder={
+                      source.has_auth && !(source.auth?.password ?? "")
+                        ? "已保存 · 留空保持不变"
+                        : "认证密码（可选）"
+                    }
+                    aria-label="认证密码"
+                    autoComplete="new-password"
+                  />
+                  <Tag color={source.has_auth || source.auth ? "blue" : "default"}>
+                    {source.has_auth || source.auth ? "已配置凭据" : "无凭据"}
+                  </Tag>
+                  {source.has_auth || source.auth ? (
+                    <Button size="small" onClick={() => clearAuth(index)}>
+                      清除凭据
+                    </Button>
+                  ) : null}
                 </div>
                 <Space size={4} wrap>
                   <Tag color={defaults.has(sourceKey(source)) ? "blue" : "default"}>

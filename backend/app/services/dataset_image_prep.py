@@ -25,6 +25,7 @@ import subprocess
 import tempfile
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -73,13 +74,19 @@ class DockerCommandError(PrepareError):
 
 
 class ImagePreparer(Protocol):
-    """The Docker operations the worker needs; tests inject an in-memory fake."""
+    """The Docker operations the worker needs; tests inject an in-memory fake.
+
+    ``login``/``clear_login`` are optional (#481): only sources with configured
+    credentials use them, so offline test fakes can omit them.
+    """
 
     def pull(self, ref: str, platform: str) -> None: ...
 
     def tag(self, src: str, dst: str) -> None: ...
 
-    def export_gzip(self, ref: str, path: str) -> int: ...
+    def export_gzip(
+        self, ref: str, path: str, *, on_progress: Callable[[int], None] | None = None
+    ) -> int: ...
 
     def image_size(self, ref: str) -> int | None: ...
 
@@ -93,19 +100,31 @@ class DockerCliImagePreparer:
     points it at the isolated DinD daemon). Every command runs the CLI directly
     as an argument list, never through a shell, and the save stream is gzipped
     incrementally so a multi-GB image is never buffered in memory.
+
+    #481: sources with credentials log in before the pull. The login writes a
+    per-thread ``DOCKER_CONFIG`` so concurrent tasks pulling from different
+    registries never race on one ``config.json``; the secret travels to the CLI
+    via ``--password-stdin`` and is never logged or embedded in argv.
     """
 
     def __init__(self, settings: Settings) -> None:
         self.binary = (settings.dataset_image_prep_docker_bin or "docker").strip()
         self.platform = (settings.dataset_image_prep_platform or "").strip()
+        self.pull_timeout = max(
+            1.0, float(getattr(settings, "dataset_image_prep_pull_timeout_seconds", 1800.0) or 1800.0)
+        )
+        self._auth_configs: dict[int, str] = {}
+        self._auth_configs_lock = threading.Lock()
 
-    def _run(self, args: list[str], *, timeout: float, action: str):
+    def _run(self, args: list[str], *, timeout: float, action: str, stdin_text: str | None = None, env: dict[str, str] | None = None):
         try:
             return subprocess.run(
                 [self.binary, *args],
                 capture_output=True,
                 text=True,
+                input=stdin_text,
                 timeout=timeout,
+                env=env,
             )
         except FileNotFoundError as exc:
             raise DockerCommandError(
@@ -114,19 +133,64 @@ class DockerCliImagePreparer:
         except subprocess.TimeoutExpired as exc:
             raise DockerCommandError(f"{action}超时（{int(timeout)} 秒）") from exc
 
-    def _checked(self, args: list[str], *, timeout: float, action: str):
-        result = self._run(args, timeout=timeout, action=action)
+    def _checked(self, args: list[str], *, timeout: float, action: str, stdin_text: str | None = None, env: dict[str, str] | None = None):
+        result = self._run(args, timeout=timeout, action=action, stdin_text=stdin_text, env=env)
         if result.returncode != 0:
             detail = (result.stderr or result.stdout or "").strip()
             raise DockerCommandError(f"{action}失败：{detail[:500]}")
         return result
+
+    def _thread_auth_env(self) -> dict[str, str] | None:
+        with self._auth_configs_lock:
+            config_dir = self._auth_configs.get(threading.get_ident())
+        if not config_dir:
+            return None
+        env = dict(os.environ)
+        env["DOCKER_CONFIG"] = config_dir
+        return env
+
+    def login(self, registry: str, username: str, password: str) -> None:
+        """Store pull credentials for this thread in an isolated DOCKER_CONFIG."""
+
+        config_dir = tempfile.mkdtemp(prefix="image-prep-docker-cfg-")
+        env = dict(os.environ)
+        env["DOCKER_CONFIG"] = config_dir
+        try:
+            self._checked(
+                ["login", "--username", username, "--password-stdin", registry],
+                timeout=TAG_TIMEOUT_SECONDS,
+                action=f"登录镜像源 {registry} ",
+                stdin_text=password,
+                env=env,
+            )
+        except Exception:
+            shutil.rmtree(config_dir, ignore_errors=True)
+            raise
+        with self._auth_configs_lock:
+            previous = self._auth_configs.get(threading.get_ident())
+            self._auth_configs[threading.get_ident()] = config_dir
+        if previous:
+            shutil.rmtree(previous, ignore_errors=True)
+
+    def clear_login(self) -> None:
+        """Drop this thread's login state and its temporary config directory."""
+
+        with self._auth_configs_lock:
+            config_dir = self._auth_configs.pop(threading.get_ident(), None)
+        if config_dir:
+            shutil.rmtree(config_dir, ignore_errors=True)
 
     def pull(self, ref: str, platform: str) -> None:
         args = ["pull"]
         if platform:
             args.extend(["--platform", platform])
         args.append(ref)
-        self._checked(args, timeout=PULL_TIMEOUT_SECONDS, action=f"拉取镜像 {ref} ")
+        self._checked(
+            args,
+            timeout=self.pull_timeout,
+            action=f"拉取镜像 {ref} ",
+            env=self._thread_auth_env(),
+        )
 
     def tag(self, src: str, dst: str) -> None:
         self._checked(
@@ -135,7 +199,9 @@ class DockerCliImagePreparer:
             action=f"标记镜像 {src} -> {dst} ",
         )
 
-    def export_gzip(self, ref: str, path: str) -> int:
+    def export_gzip(
+        self, ref: str, path: str, *, on_progress: Callable[[int], None] | None = None
+    ) -> int:
         target = Path(path)
         timed_out = threading.Event()
         with tempfile.TemporaryFile() as errors:
@@ -168,6 +234,8 @@ class DockerCliImagePreparer:
                     assert process.stdout is not None
                     while chunk := process.stdout.read(1024 * 1024):
                         compressed.write(chunk)
+                        if on_progress is not None:
+                            on_progress(target.stat().st_size)
                 try:
                     returncode = process.wait(timeout=60)
                 except subprocess.TimeoutExpired as exc:
@@ -333,6 +401,30 @@ def _retry_at(attempts: int, max_attempts: int, now: datetime) -> datetime | Non
     return now + timedelta(seconds=delay)
 
 
+# Substrings that mark a pull failure as transient (#481): the Docker daemon
+# keeps completed layers, so retrying the same source resumes from them instead
+# of paying the full download again on the next source.
+_TRANSIENT_PULL_MARKERS = (
+    "超时",
+    "unexpected eof",
+    "connection reset",
+    "connection refused",
+    "i/o timeout",
+    "tls handshake timeout",
+    "temporary failure",
+    "client.timeout",
+    "context deadline exceeded",
+    "eof",
+)
+
+
+def _transient_pull_error(exc: Exception) -> bool:
+    """True when the pull error is worth a same-source retry (layer resume)."""
+
+    text = f"{type(exc).__name__} {exc}".lower()
+    return any(marker in text for marker in _TRANSIENT_PULL_MARKERS)
+
+
 def _cleanup(
     docker: ImagePreparer,
     tar_path: Path | None,
@@ -385,6 +477,9 @@ def prepare_one(
     settings: Settings,
     docker: ImagePreparer | None = None,
     store=None,
+    progress: Callable[[str, int | None], None] | None = None,
+    progress_factory: Callable[[Session, object], Callable[[str, int | None], None]]
+    | None = None,
 ) -> PrepareOutcome:
     """Claim and prepare at most one dataset image tarball.
 
@@ -392,10 +487,16 @@ def prepare_one(
     hold a database transaction. On success the object is uploaded, HEADed and
     the row marked ``ready`` before local cleanup runs; a cleanup failure keeps
     ``ready`` and records ``local_cleanup=failed`` for the periodic sweep.
+
+    ``progress`` (#481) receives ``("pull", None)``, ``("save", bytes_so_far)``
+    and ``("upload", tar_size)`` notifications; ``progress_factory`` builds the
+    callback from ``(session, claimed_row)`` after the claim (the worker uses it
+    to persist the row's live stage) and takes precedence over ``progress``.
     """
 
     settings = settings or get_settings()
     docker = docker or DockerCliImagePreparer(settings)
+    report = progress or (lambda _stage, _bytes: None)
     # Automatic retry: due failed rows become preparing again, then the normal
     # lease claim below serializes them. The update is one statement, so
     # concurrent workers cannot double-enqueue a row.
@@ -404,6 +505,8 @@ def prepare_one(
     row = claim_preparing_artifact(session, settings)
     if row is None:
         return PrepareOutcome(claimed=False)
+    if progress_factory is not None:
+        report = progress_factory(session, row)
 
     image = row.image_ref
     object_key = row.object_key
@@ -492,25 +595,105 @@ def prepare_one(
             pull_errors: list[str] = []
             pull_started = time.monotonic()
             pull_attempt_seconds = 0.0
-            for source, candidate in candidates:
-                if source.name not in attempted_sources:
-                    attempted_sources.append(source.name)
-                attempt_started = time.monotonic()
-                try:
-                    docker.pull(candidate, platform)
-                except Exception as exc:
-                    record_source_result(
-                        source.name,
-                        seconds=time.monotonic() - attempt_started,
-                        bytes_transferred=0,
-                        success=False,
+            attempts_per_source = max(
+                1,
+                int(
+                    getattr(
+                        settings,
+                        "dataset_image_prep_pull_attempts_per_source",
+                        2,
                     )
-                    pull_errors.append(f"{source.name} ({candidate})：{exc}")
-                    continue
-                pull_attempt_seconds = time.monotonic() - attempt_started
-                pulled_ref = candidate
-                source_name = source.name
-                break
+                    or 1,
+                ),
+            )
+            failure_threshold = max(
+                1,
+                int(
+                    getattr(
+                        settings,
+                        "dataset_image_prep_source_failure_threshold",
+                        2,
+                    )
+                    or 1,
+                ),
+            )
+            cooldown_seconds = max(
+                0.0,
+                float(
+                    getattr(
+                        settings,
+                        "dataset_image_prep_source_cooldown_seconds",
+                        600.0,
+                    )
+                    or 0.0,
+                ),
+            )
+            supports_login = callable(getattr(docker, "login", None)) and callable(
+                getattr(docker, "clear_login", None)
+            )
+            try:
+                for source, candidate in candidates:
+                    if source.name not in attempted_sources:
+                        attempted_sources.append(source.name)
+                    if source.auth is not None:
+                        if not supports_login:
+                            pull_errors.append(
+                                f"{source.name} ({candidate})：镜像准备器不支持认证登录"
+                            )
+                            continue
+                        login_started = time.monotonic()
+                        try:
+                            docker.login(  # type: ignore[union-attr]
+                                source.registry,
+                                source.auth.username,
+                                source.auth.password,
+                            )
+                        except Exception as exc:
+                            record_source_result(
+                                source.name,
+                                seconds=time.monotonic() - login_started,
+                                bytes_transferred=0,
+                                success=False,
+                                failure_threshold=failure_threshold,
+                                cooldown_seconds=cooldown_seconds,
+                            )
+                            pull_errors.append(
+                                f"{source.name} ({candidate})：登录失败：{exc}"
+                            )
+                            continue
+                    for attempt_index in range(attempts_per_source):
+                        attempt_started = time.monotonic()
+                        try:
+                            report("pull", None)
+                            docker.pull(candidate, platform)
+                        except Exception as exc:
+                            record_source_result(
+                                source.name,
+                                seconds=time.monotonic() - attempt_started,
+                                bytes_transferred=0,
+                                success=False,
+                                failure_threshold=failure_threshold,
+                                cooldown_seconds=cooldown_seconds,
+                            )
+                            pull_errors.append(f"{source.name} ({candidate})：{exc}")
+                            # A retry on the same source resumes from the layers
+                            # the DinD daemon already keeps; switching sources
+                            # would throw that progress away.
+                            if (
+                                attempt_index + 1 < attempts_per_source
+                                and _transient_pull_error(exc)
+                            ):
+                                continue
+                            break
+                        pull_attempt_seconds = time.monotonic() - attempt_started
+                        pulled_ref = candidate
+                        source_name = source.name
+                        break
+                    if pulled_ref is not None:
+                        break
+            finally:
+                if supports_login:
+                    docker.clear_login()  # type: ignore[union-attr]
             if pulled_ref is None:
                 raise PrepareError(
                     "所有公开源均拉取失败：" + "；".join(pull_errors)
@@ -530,12 +713,19 @@ def prepare_one(
                 )
             outcome.source_stats = source_stats_snapshot()
             save_started = time.monotonic()
-            local_size = docker.export_gzip(canonical, str(tar_path))
+            report("save", 0)
+            local_size = docker.export_gzip(
+                canonical,
+                str(tar_path),
+                on_progress=lambda written: report("save", written),
+            )
+            report("save", local_size)
             outcome.save_seconds = time.monotonic() - save_started
             outcome.tar_bytes = local_size
             if local_size <= 0:
                 raise PrepareError("导出的镜像 tar 为空")
             upload_started = time.monotonic()
+            report("upload", local_size)
             store.put_file(
                 object_key,
                 tar_path,
@@ -592,6 +782,11 @@ def prepare_one(
             )
         row.local_cleanup = cleanup_status
         row.cleanup_error = cleanup_error
+        # The attempt is over: no active stage may survive on a ready/failed
+        # row, otherwise the readiness UI would keep rendering a live pull.
+        row.stage = None
+        row.stage_updated_at = None
+        row.progress_bytes = None
         session.commit()
         outcome.status = row.status
         outcome.source = source_name or row.source

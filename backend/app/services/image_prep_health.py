@@ -78,19 +78,33 @@ def image_prep_queue_counts(session: Session) -> dict[str, int]:
 
 def record_image_prep_heartbeat(
     session: Session,
+    settings: Settings | None = None,
     *,
     enabled: bool = True,
     now: datetime | None = None,
+    concurrency: int | None = None,
 ) -> ServiceHeartbeat:
     """Upsert the image-prep liveness row with the current queue depth.
 
     A disabled worker must not look healthy: the console profile is the deploy
     gate, so recording ``enabled=False`` keeps the launch gate closed while the
-    container still idles for its healthcheck.
+    container still idles for its healthcheck. ``concurrency`` (#481) lets the
+    readiness UI state the real lane count instead of guessing; it falls back
+    to the configured setting.
     """
 
+    settings = settings or get_settings()
     beat_at = _now(now)
-    detail = {"enabled": bool(enabled), **image_prep_queue_counts(session)}
+    lanes = (
+        int(concurrency)
+        if concurrency is not None
+        else max(1, int(getattr(settings, "dataset_image_prep_concurrency", 1) or 1))
+    )
+    detail = {
+        "enabled": bool(enabled),
+        "concurrency": max(1, lanes),
+        **image_prep_queue_counts(session),
+    }
     beat = session.get(ServiceHeartbeat, IMAGE_PREP_HEARTBEAT_NAME)
     if beat is None:
         beat = ServiceHeartbeat(
@@ -151,6 +165,13 @@ def image_prep_health(
         if oldest_queued_at is not None
         else 0
     )
+    raw_concurrency = (beat.detail_json or {}).get("concurrency") if beat else None
+    try:
+        concurrency = max(1, int(raw_concurrency))
+    except (TypeError, ValueError):
+        concurrency = max(
+            1, int(getattr(settings, "dataset_image_prep_concurrency", 1) or 1)
+        )
 
     return {
         "online": online,
@@ -158,6 +179,9 @@ def image_prep_health(
         "last_heartbeat_at": _iso(beat.beat_at if beat is not None else None),
         "age_seconds": age,
         "timeout_seconds": threshold,
+        # #481: the lane count the running worker reported, so UI copy can say
+        # "并发 N 路" instead of the historical "串行".
+        "concurrency": concurrency,
         "queued_count": counts["queued"],
         "processing_count": counts["processing"],
         "failed_count": counts["failed"],
