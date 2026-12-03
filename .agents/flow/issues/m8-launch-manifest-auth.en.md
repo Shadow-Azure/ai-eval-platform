@@ -6,7 +6,7 @@ English | [中文](m8-launch-manifest-auth.md)
 kind: issue
 milestone: m8
 priority: P1
-status: in-progress
+status: done
 scope:
   - .agents/flow/issues/m8-launch-manifest-auth.*
   - backend/app/services/dataset_images.py
