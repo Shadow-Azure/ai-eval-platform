@@ -1010,7 +1010,7 @@ def build_retry_dispatch(
     # defaults/source lookups local so this module does not import evaluations
     # at import time (evaluations imports the callback handlers).
     from ..agent_timeout import dispatch_timeout_seconds, job_timeout_minutes
-    from .dataset_images import effective_sources, source_records
+    from .dataset_images import contract_source_records, effective_sources
     from .evaluations import DEFAULT_MAX_TURNS
 
     run = ctx.run
@@ -1043,7 +1043,7 @@ def build_retry_dispatch(
             run.agent_timeout_seconds or DEFAULT_AGENT_TIMEOUT_SECONDS
         ),
         # M8-33/M8-36: retries must not silently fall back to Docker Hub.
-        "image_sources": source_records(effective_sources(session, settings)),
+        "image_sources": contract_source_records(effective_sources(session, settings)),
         "runs_on": runs_on,
         "cases": [
             {

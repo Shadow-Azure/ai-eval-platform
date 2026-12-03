@@ -28,7 +28,7 @@ from app.models import (
 )
 from app.runner_contracts import validate_payload
 from app.seed import ensure_default_scope
-from app.services import evaluations
+from app.services import dataset_images, evaluations
 from app.services.runner_labels import RunnerLabelsMissing
 from fastapi.testclient import TestClient
 from sqlalchemy import select
@@ -570,6 +570,42 @@ def test_manifest_defaults_max_turns_to_200(seeded: Session, configure_settings)
     for row in rows:
         manifest = json.loads(row.payload_json["manifest_text"])
         assert manifest["max_turns"] == 200
+
+
+def test_manifest_strips_registry_auth_from_image_sources(
+    seeded: Session, configure_settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#485 regression: an authenticated source must not break the manifest.
+
+    ``RegistrySource.as_dict`` keeps ``auth`` for persistence, but the shard
+    manifest contract forbids extra properties and the manifest is stored in
+    the dispatch outbox and served to Runners, so the credential must never
+    reach it.
+    """
+
+    configure_settings(RUNNER_CALLBACK_BASE_URL="http://127.0.0.1:8000")
+    source = dataset_images.RegistrySource(
+        name="private",
+        registry="1ms.run",
+        prefix="cache",
+        auth=dataset_images.RegistryAuth(username="robot", password="s3cret"),
+    )
+    monkeypatch.setattr(
+        evaluations, "effective_sources", lambda *_args, **_kwargs: [source]
+    )
+
+    run, _created = create_eval(seeded, shard_size=2)
+
+    rows = seeded.query(Outbox).filter(Outbox.aggregate_id == run.id).all()
+    assert rows
+    for row in rows:
+        manifest = json.loads(row.payload_json["manifest_text"])
+        validate_payload("manifest", manifest)
+        assert manifest["image_sources"] == [
+            {"name": "private", "registry": "1ms.run", "prefix": "cache", "enabled": True}
+        ]
+        assert "auth" not in row.payload_json["manifest_text"]
+        assert "s3cret" not in row.payload_json["manifest_text"]
 
 
 # ---------------------------------------------------------------------------

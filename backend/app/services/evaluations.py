@@ -52,7 +52,7 @@ from ..models import (
 from ..money import money_str
 from ..runner_contracts import ContractInvalid, validate_payload
 from . import token_usage
-from .dataset_images import effective_sources, source_records
+from .dataset_images import contract_source_records, effective_sources
 from .runner_labels import RunnerLabelsMissing, pool_runner_labels
 
 logger = logging.getLogger(__name__)
@@ -536,7 +536,7 @@ def build_case_dispatches(
                 run.agent_timeout_seconds or DEFAULT_AGENT_TIMEOUT_SECONDS
             ),
             # M8-33: freeze the ordered public image sources for runtime fallback.
-            "image_sources": source_records(effective_sources(session, settings)),
+            "image_sources": contract_source_records(effective_sources(session, settings)),
             "runs_on": runs_on,
             "cases": [
                 {

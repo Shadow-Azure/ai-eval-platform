@@ -435,6 +435,10 @@ def test_retryable_failure_creates_exactly_one_new_attempt_and_dispatch(
     import json
 
     retry_manifest = json.loads(retry[0].payload_json["manifest_text"])
+    # #485: retries rebuild the manifest too, so it must stay contract-valid
+    # and never carry registry auth.
+    validate_payload("manifest", retry_manifest)
+    assert all("auth" not in source for source in retry_manifest["image_sources"])
     # M8-36: attempt 2 carries the same run-wide fields as attempt 1; leaving
     # image_sources out silently falls back to Docker Hub.
     assert "image_sources" in retry_manifest
