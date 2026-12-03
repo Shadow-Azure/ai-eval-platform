@@ -185,6 +185,28 @@ def test_record_source_result_success_resets_the_cooldown() -> None:
     ) == set()
 
 
+def test_contract_source_records_drop_credentials_but_persistence_keeps_them() -> None:
+    """Manifest projection must not carry auth; persistence still round-trips it."""
+
+    source = dataset_images.RegistrySource(
+        name="private",
+        registry="1ms.run",
+        prefix="cache",
+        auth=dataset_images.RegistryAuth(username="robot", password="s3cret"),
+    )
+    contract = dataset_images.contract_source_records([source])
+    assert contract == [
+        {"name": "private", "registry": "1ms.run", "prefix": "cache", "enabled": True}
+    ]
+    assert "auth" not in contract[0]
+    # ``as_dict`` is the persistence view: it must keep the credential so a
+    # re-save of the source settings does not silently drop it.
+    assert dataset_images.source_records([source])[0]["auth"] == {
+        "username": "robot",
+        "password": "s3cret",
+    }
+
+
 def test_order_sources_by_health_skips_cooling_sources(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

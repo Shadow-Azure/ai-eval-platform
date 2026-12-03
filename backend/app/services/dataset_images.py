@@ -106,6 +106,25 @@ class RegistrySource:
             "auth": self.auth.as_dict() if self.auth else None,
         }
 
+    def contract_dict(self) -> dict[str, Any]:
+        """Manifest-contract view: never carries registry credentials.
+
+        The shard manifest is persisted in the dispatch outbox and served to
+        Runners, so it must stay inside
+        ``runner-contract/schemas/v1/task-manifest.schema.json``. That schema
+        forbids extra properties (``auth``) and the manifest must never expose
+        a registry password. Authentication is an image-prep concern, so this
+        view deliberately drops it; ``as_dict`` keeps it for source
+        persistence.
+        """
+
+        return {
+            "name": self.name,
+            "registry": self.registry,
+            "prefix": self.prefix,
+            "enabled": self.enabled,
+        }
+
     def public_dict(self) -> dict[str, Any]:
         """API-safe view: ``has_auth`` plus the stored username, no password.
 
@@ -461,6 +480,14 @@ def parse_source_records(
 
 def source_records(sources: Iterable[RegistrySource]) -> list[dict[str, Any]]:
     return [source.as_dict() for source in sources]
+
+
+def contract_source_records(
+    sources: Iterable[RegistrySource],
+) -> list[dict[str, Any]]:
+    """``image_sources`` for the shard manifest (contract-safe, no credentials)."""
+
+    return [source.contract_dict() for source in sources]
 
 
 def default_sources(settings: Settings | None = None) -> list[RegistrySource]:
