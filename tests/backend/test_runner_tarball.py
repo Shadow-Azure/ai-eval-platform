@@ -13,6 +13,7 @@ import pytest
 from app.api import runners as runners_api
 from app.services.object_store import ObjectMissing, ObjectStoreError
 from fastapi.testclient import TestClient
+from object_stub import StubObjectStore
 
 PAYLOAD = b"\x1f\x8b" + b"runner-archive-bytes" * 16
 TARBALL_URL = "/runner/v1/runner-tarball/2.338.2.tar.gz"
@@ -48,7 +49,11 @@ class FakeStore:
 @pytest.fixture
 def store(monkeypatch: pytest.MonkeyPatch):
     def _install(fake: FakeStore) -> FakeStore:
-        monkeypatch.setattr(runners_api, "object_store_from_settings", lambda _settings: fake)
+        monkeypatch.setattr(
+            runners_api,
+            "object_store_from_settings",
+            lambda _settings, **_kwargs: fake,
+        )
         return fake
 
     return _install
@@ -71,6 +76,36 @@ def test_streams_the_cached_archive_with_the_runner_token(
     assert 'filename="2.338.2.tar.gz"' in response.headers["content-disposition"]
     assert fake.headed == ["runner/actions-runner-linux-x64-2.338.2.tar.gz"]
     assert fake.streamed == fake.headed
+
+
+def test_streams_through_the_internal_object_store_endpoint(
+    client: TestClient, configure_settings
+) -> None:
+    """Issue #489: the proxy must read OSS internally, not over public egress."""
+
+    key = "runner/actions-runner-linux-x64-2.338.2.tar.gz"
+    with StubObjectStore() as stub:
+        stub.add_bytes(key, PAYLOAD)
+        # The public endpoint is unreachable. A regression to the public store
+        # fails the request instead of silently passing.
+        configure_settings(
+            S3_ENDPOINT="http://127.0.0.1:1",
+            S3_INTERNAL_ENDPOINT=stub.endpoint,
+            S3_BUCKET=stub.bucket,
+            S3_ACCESS_KEY="test-access",
+            S3_SECRET_KEY="test-secret",
+            S3_ADDRESSING_STYLE="path",
+            S3_REGION="oss-cn-hangzhou",
+            RUNNER_HEARTBEAT_TOKEN="platform-side-token",
+        )
+
+        response = client.get(
+            TARBALL_URL, headers={"Authorization": "Bearer platform-side-token"}
+        )
+
+    assert response.status_code == 200
+    assert response.content == PAYLOAD
+    assert response.headers["content-length"] == str(len(PAYLOAD))
 
 
 def test_requires_the_runner_token_when_configured(
@@ -106,7 +141,11 @@ def test_unknown_version_returns_not_found(client: TestClient, store) -> None:
 
 
 def test_unconfigured_object_store_returns_unavailable(client: TestClient, monkeypatch) -> None:
-    monkeypatch.setattr(runners_api, "object_store_from_settings", lambda _settings: None)
+    monkeypatch.setattr(
+        runners_api,
+        "object_store_from_settings",
+        lambda _settings, **_kwargs: None,
+    )
 
     response = client.get(TARBALL_URL)
 
