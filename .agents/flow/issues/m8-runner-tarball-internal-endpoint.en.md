@@ -11,6 +11,7 @@ scope:
   - .agents/flow/issues/m8-runner-tarball-internal-endpoint.*
   - backend/app/api/runners.py
   - tests/backend/**
+  - plans/2026-12-04-pr490-review.md
 adr: []
 github:
   number: 489
