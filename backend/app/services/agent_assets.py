@@ -76,6 +76,17 @@ MAX_SOURCE_EXTRACT_BYTES = 512 * 1024 * 1024
 MAX_RUNTIME_COMMAND_LENGTH = 2000
 MAX_RUNTIME_LABEL_LENGTH = 100
 MAX_LOAD_TEST_LOG_TAIL = 20_000
+# Issue #488: resolving a CLI-generated source re-runs install+init at the
+# resolved commit. Bump the version whenever those validation semantics change:
+# it is part of both resolve digests, so older snapshots and request-cache
+# entries are re-resolved exactly once instead of being reused as if they had
+# been validated at the current commit.
+SOURCE_VALIDATION_VERSION = 1
+# Issue #488: install+init each get 240s, so the worst case (480s) stays below
+# the 600s launch timeout and a slow source surfaces the phase-aware validation
+# error instead of a generic launch_timeout.
+SOURCE_VALIDATION_TIMEOUT_SECONDS = 240
+MAX_SOURCE_VALIDATION_LOG_CHARS = 2000
 RUNTIME_PREREQUISITE_KEYS = ("install_command", "init_command", "runtime")
 DEFAULT_SHELL_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
@@ -451,12 +462,22 @@ def _log_tail(chunks: list[str]) -> str:
     return text[-MAX_LOAD_TEST_LOG_TAIL:]
 
 
-def _append_command_log(chunks: list[str], phase: str, command: str, output: str) -> None:
+def _append_command_log(
+    chunks: list[str],
+    phase: str,
+    command: str,
+    output: str,
+    *,
+    include_command: bool = True,
+) -> None:
+    # Resolve-time validation hides the command text: the admin-only load-test
+    # endpoints keep it, but a launch error must not echo the install command.
+    header = f"$ {phase}: {command}" if include_command else f"$ {phase}:"
     body = (output or "").strip()
     if body:
-        chunks.append(f"$ {phase}: {command}\n{body}")
+        chunks.append(f"{header}\n{body}")
     else:
-        chunks.append(f"$ {phase}: {command}")
+        chunks.append(header)
 
 
 def _load_test_budget() -> dict[str, int]:
@@ -736,7 +757,13 @@ def extract_source_archive(data: bytes, destination: Path | str) -> Path:
 
 
 def _execute_load_test(
-    prerequisites: dict[str, str], *, source_dir: Path | None = None, runner=None
+    prerequisites: dict[str, str],
+    *,
+    source_dir: Path | None = None,
+    runner=None,
+    timeout: int = LOAD_TEST_TIMEOUT_SECONDS,
+    require_generated: bool = True,
+    include_command: bool = True,
 ) -> tuple[dict[str, Any], bool]:
     """Run install then init in a temp HOME and scan the generated assets.
 
@@ -749,6 +776,12 @@ def _execute_load_test(
     Returns ``(stored_result, infrastructure_error)``. A non-zero exit or an
     empty generated tree is a normal failed test; a timeout/OSError is an
     infrastructure error surfaced as source.status=error.
+
+    ``require_generated=False`` is used by resolve-time validation (#488): an
+    init command may legitimately generate nothing when the launch only selects
+    Git-scanned assets. The caller then reports the missing generated selection
+    itself, so a source that only fails because nobody asked for generated
+    assets is not rejected.
 
     SECURITY: this is process-level isolation, not a sandbox. The commands
     are administrator-configured and run as the API worker user with the host
@@ -775,26 +808,25 @@ def _execute_load_test(
             "PATH": os.environ.get("PATH") or DEFAULT_SHELL_PATH,
         }
         for phase, command in (("install", install_command), ("init", init_command)):
+            header = f"$ {phase}: {command}" if include_command else f"$ {phase}:"
             try:
                 completed = runner(
                     command,
                     cwd=cwd,
                     env=env,
-                    timeout=LOAD_TEST_TIMEOUT_SECONDS,
+                    timeout=timeout,
                 )
             except subprocess.TimeoutExpired:
                 status = "failed"
                 error = "load_test_timeout"
                 infrastructure_error = True
-                chunks.append(
-                    f"$ {phase}: {command}\n超时（{LOAD_TEST_TIMEOUT_SECONDS}s）"
-                )
+                chunks.append(f"{header}\n超时（{timeout}s）")
                 break
             except (OSError, subprocess.SubprocessError) as exc:
                 status = "failed"
                 error = "load_test_execution_failed"
                 infrastructure_error = True
-                chunks.append(f"$ {phase}: {command}\n执行失败：{exc}")
+                chunks.append(f"{header}\n执行失败：{exc}")
                 break
             output = "\n".join(
                 part.strip()
@@ -804,7 +836,9 @@ def _execute_load_test(
                 )
                 if part and part.strip()
             )
-            _append_command_log(chunks, phase, command, output)
+            _append_command_log(
+                chunks, phase, command, output, include_command=include_command
+            )
             if int(getattr(completed, "returncode", 1)) != 0:
                 status = "failed"
                 error = f"{phase}_command_failed"
@@ -819,9 +853,10 @@ def _execute_load_test(
                 chunks.append(f"$ scan\n{exc}")
             else:
                 if not generated:
-                    status = "failed"
-                    error = "no_generated_assets"
-                    chunks.append("$ scan\n命令执行成功，但未发现生成的 Skill/Command/Subagent")
+                    if require_generated:
+                        status = "failed"
+                        error = "no_generated_assets"
+                        chunks.append("$ scan\n命令执行成功，但未发现生成的 Skill/Command/Subagent")
 
     result: dict[str, Any] = {
         "status": status,
@@ -910,6 +945,156 @@ def _run_load_test_from_checkout(
         result, _infrastructure_error = _execute_load_test(
             prerequisites, source_dir=source_root, runner=runner
         )
+    result["repo_url"] = repo_url.strip()
+    result["requested_ref"] = requested_ref
+    result["resolved_commit"] = commit
+    return result
+
+
+def _validation_log_tail(result: dict[str, Any]) -> str:
+    return str(result.get("log_tail") or "")[-MAX_SOURCE_VALIDATION_LOG_CHARS:]
+
+
+def _validation_diagnostic_line(log_tail: str) -> str:
+    """The first output line after the last phase marker.
+
+    The load-test tail starts with the install chunk, so scanning from the top
+    would report install stdout as the "cause" of an init failure. Find the
+    last ``$ install:``/``$ init:`` marker and use the first non-command line
+    after it.
+    """
+
+    lines = [line.strip() for line in log_tail.splitlines()]
+    start = 0
+    for index, line in enumerate(lines):
+        if line.startswith("$ install:") or line.startswith("$ init:"):
+            start = index + 1
+    for line in lines[start:]:
+        if line and not line.startswith("$ "):
+            return line
+    for line in reversed(lines):
+        if line and not line.startswith("$ "):
+            return line
+    return "未提供上游输出"
+
+
+def _validation_phase(log_tail: str) -> str:
+    """The phase whose command produced the last log chunk."""
+
+    for line in reversed(log_tail.splitlines()):
+        stripped = line.strip()
+        if stripped.startswith("$ install:"):
+            return "install"
+        if stripped.startswith("$ init:"):
+            return "init"
+    return "init"
+
+
+_INSTALL_TRANSIENT_MARKERS = (
+    "econnreset",
+    "etimedout",
+    "eai_again",
+    "enotfound",
+    "npm err! network",
+    "network request",
+    "socket hang up",
+    "fetch failed",
+    "tls",
+    "429",
+    "502",
+    "503",
+    "504",
+)
+
+
+def _install_failure_is_transient(tail: str) -> bool:
+    """Whether an install failure looks like a retryable network/npm blip."""
+
+    lowered = tail.lower()
+    return any(marker in lowered for marker in _INSTALL_TRANSIENT_MARKERS)
+
+
+def _source_validation_failure(
+    result: dict[str, Any], commit: str
+) -> AgentAssetError:
+    """Map a failed resolve-time load test to a stable, phase-aware asset error."""
+
+    error = str(result.get("error") or "")
+    tail = _validation_log_tail(result)
+    phase = _validation_phase(tail)
+    retryable = False
+    if error == "load_test_timeout":
+        code, status, retryable = "asset_source_validation_timeout", 503, True
+    elif error == "load_test_execution_failed":
+        # The shell could not even start: infrastructure, not a source bug.
+        code, status, retryable = "asset_source_validation_unavailable", 503, True
+    elif error == "install_command_failed":
+        if _install_failure_is_transient(tail):
+            # A transient npm/CDN/network failure must stay retryable; the
+            # deterministic build error keeps the permanent install code.
+            code, status, retryable, phase = (
+                "asset_source_validation_unavailable",
+                503,
+                True,
+                "install",
+            )
+        else:
+            code, status, phase = "asset_source_install_failed", 422, "install"
+    elif error == "init_command_failed":
+        code, status, phase = "asset_source_init_failed", 422, "init"
+    else:
+        # A command-output/scan failure; no generated selection can exist.
+        code, status, phase = "asset_source_init_incomplete", 422, "init"
+    diagnostic = _validation_diagnostic_line(tail)
+    message = (
+        f"按所选版本构建资产失败（阶段：{phase}，commit {commit[:12]}）：{diagnostic}"
+    )
+    if tail and tail != diagnostic:
+        message = f"{message}\n{tail}"
+    details: dict[str, Any] = {
+        # Never use the key ``phase``: the async launch read model reserves
+        # ``details["phase"]`` for its own step key.
+        "asset_phase": phase,
+        "resolved_commit": commit,
+        "log_tail": tail,
+    }
+    if retryable:
+        details["retryable"] = True
+    return AgentAssetError(code, message, status=status, details=details)
+
+
+def _validate_source_setup(
+    archive: bytes,
+    *,
+    prerequisites: dict[str, str],
+    repo_url: str,
+    requested_ref: str,
+    commit: str,
+) -> dict[str, Any]:
+    """Run install+init in the resolved commit checkout before freezing.
+
+    Issue #488: the stored load test may describe an older default-branch
+    commit. Re-running the same commands against the archive that the runner
+    will later build turns a broken source into a fast launch error instead of
+    a run whose every case fails during asset initialization.
+    """
+
+    with tempfile.TemporaryDirectory(
+        prefix="agent-asset-source-validation-"
+    ) as source_tmp:
+        source_root = extract_source_archive(archive, Path(source_tmp))
+        # Match eval-time initialization: a committed ``.claude`` tree is not
+        # part of the validation result, only what install/init generates.
+        shutil.rmtree(source_root / ".claude", ignore_errors=True)
+        result, _infrastructure_error = _execute_load_test(
+            prerequisites,
+            source_dir=source_root,
+            timeout=SOURCE_VALIDATION_TIMEOUT_SECONDS,
+            require_generated=False,
+            include_command=False,
+        )
+    if result.get("status") != "passed":
+        raise _source_validation_failure(result, commit)
     result["repo_url"] = repo_url.strip()
     result["requested_ref"] = requested_ref
     result["resolved_commit"] = commit
@@ -1014,7 +1199,90 @@ def _generated_source_assets(
 ) -> tuple[list[ScannedAsset], dict[str, bytes]]:
     """Convert the stored generated manifest into scan assets + file bytes."""
 
+    return _generated_assets_from_load_test(source.load_test_json or {})
+
+
+def _stated_generated_paths(source: AgentAssetSource) -> set[str]:
+    """Paths the source's last passed load test claimed, for init diagnostics.
+
+    Only used to explain a selection miss after resolve-time validation
+    produced no generated asset; malformed entries are ignored because the
+    stored result was validated when it was written.
+    """
+
     load_test = source.load_test_json or {}
+    if load_test.get("status") != "passed":
+        return set()
+    paths: set[str] = set()
+    generated = load_test.get("generated")
+    if not isinstance(generated, list):
+        return paths
+    for item in generated:
+        if not isinstance(item, dict):
+            continue
+        path = str(item.get("path") or "").strip().strip("/")
+        if path:
+            paths.add(path)
+        files = item.get("files")
+        if not isinstance(files, list):
+            continue
+        for file_item in files:
+            if isinstance(file_item, dict):
+                file_path = str(file_item.get("path") or "").strip().strip("/")
+                if file_path:
+                    paths.add(file_path)
+    return paths
+
+
+def _expected_generated_selection_error(
+    error: AgentAssetError,
+    requested_paths: list[str],
+    expected_paths: set[str],
+) -> list[str]:
+    """Expected generated paths that a selection miss after validation refers to.
+
+    Resolve-time validation runs with ``require_generated=False`` so a source
+    that only serves Git-scanned assets still launches. When the selection
+    explicitly asks for a path the last passed load test used to generate, an
+    empty fresh tree is instead an incomplete init: report it as such with the
+    concrete missing paths.
+    """
+
+    if error.code not in (
+        "asset_path_not_found",
+        "skill_manifest_missing",
+        "asset_type_unresolved",
+    ):
+        return []
+    failing = str((error.details or {}).get("path") or "").strip().strip("/")
+    candidates = [failing, *(str(path or "").strip().strip("/") for path in requested_paths)]
+    if not expected_paths:
+        # A source that was never successfully load-tested has no stored
+        # generated path to compare with. A ``.claude`` selection is still
+        # init-owned, so report it as incomplete rather than a generic miss.
+        return sorted(
+            {
+                candidate
+                for candidate in candidates
+                if candidate == ".claude" or candidate.startswith(".claude/")
+            }
+        )
+    missing: set[str] = set()
+    for candidate in candidates:
+        if not candidate:
+            continue
+        for expected in expected_paths:
+            if expected == candidate or expected.startswith(candidate + "/"):
+                missing.add(expected)
+    return sorted(missing)
+
+
+def _generated_assets_from_load_test(
+    load_test: dict[str, Any] | None,
+) -> tuple[list[ScannedAsset], dict[str, bytes]]:
+    """Convert a load-test result into scan assets + file bytes."""
+
+    load_test = load_test or {}
     if load_test.get("status") != "passed":
         return [], {}
     generated = load_test.get("generated") or []
@@ -1624,6 +1892,10 @@ def _selection_digest(
     # sources include this key, keeping command-less digests unchanged.
     if source_mode:
         document["source_mode"] = True
+        # Issue #488: a snapshot must record that its generated assets were
+        # validated from the resolved commit. Bumping the version invalidates
+        # every snapshot frozen by the previous resolution pipeline.
+        document["source_validation_version"] = SOURCE_VALIDATION_VERSION
     # Issue #452 follow-up: an artifact URL is part of the frozen preparation
     # input. Including it means an old snapshot without a cached artifact no
     # longer satisfies the same selection, so the next resolve creates a
@@ -1678,6 +1950,10 @@ def _request_digest(
         "runtime_prerequisites": source.runtime_prerequisites_json or {},
         "load_test": source.load_test_json or {},
     }
+    if source.runtime_prerequisites_json:
+        # Issue #488: a request cache entry written before resolve-time source
+        # validation must not satisfy the same request any more.
+        document["source_validation_version"] = SOURCE_VALIDATION_VERSION
     payload = json.dumps(
         document,
         ensure_ascii=False,
@@ -2067,6 +2343,25 @@ def _object_store(settings: Settings) -> ObjectStore:
     )
 
 
+def _snapshot_validation_matches(
+    snapshot: AgentAssetSnapshot, *, commit: str, source_mode: bool
+) -> bool:
+    """Whether a reusable snapshot carries current resolve-time validation.
+
+    Digests already include the validation version; this guard is defensive
+    so a hand-edited or pre-release manifest can never be reused as validated.
+    """
+
+    if not source_mode:
+        return True
+    validation = (snapshot.manifest_json or {}).get("source_validation") or {}
+    return (
+        validation.get("version") == SOURCE_VALIDATION_VERSION
+        and validation.get("resolved_commit") == commit
+        and validation.get("status") == "passed"
+    )
+
+
 def resolve_assets(
     session: Session,
     *,
@@ -2100,6 +2395,12 @@ def resolve_assets(
         # the expensive tree/blob scan. A branch move produces a new commit and
         # therefore a cache miss; a source edit changes the digest inputs.
         commit = client.resolve_commit(owner, repo, ref)
+        # A source with administrator-configured install/init commands is a
+        # CLI-generated source. The runner rebuilds its `.claude` tree from the
+        # resolved commit, so the source inputs must be known before the
+        # generated assets and selection are computed (issue #488).
+        runtime_prerequisites = dict(source.runtime_prerequisites_json or {})
+        source_mode = bool(runtime_prerequisites)
         request_digest = _request_digest(
             source,
             ref=ref,
@@ -2118,8 +2419,12 @@ def resolve_assets(
             .order_by(AgentAssetSnapshot.created_at.desc())
             .limit(1)
         )
-        if cached is not None and not (cached.manifest_json or {}).get(
-            "runtime_artifacts_error"
+        if (
+            cached is not None
+            and not (cached.manifest_json or {}).get("runtime_artifacts_error")
+            and _snapshot_validation_matches(
+                cached, commit=commit, source_mode=source_mode
+            )
         ):
             # A partial artifact snapshot is an intentional retry input (see
             # the pending digest below); never freeze its missing files in the
@@ -2138,19 +2443,71 @@ def resolve_assets(
         )
         commit = scan.resolved_commit
         blobs = {entry.path: entry for entry in scan.tree_entries if entry.entry_type == "blob"}
-        generated_assets, generated_files = _generated_source_assets(source)
+        validation_result: dict[str, Any] | None = None
+        source_archive: bytes | None = None
+        expected_generated = _stated_generated_paths(source) if source_mode else set()
+        if source_mode:
+            # Issue #488: validation runs install/init for up to 240s per
+            # command. Release the read transaction first so the API worker
+            # does not sit idle-in-transaction for the whole build; the source
+            # fields needed below are captured before the commit.
+            source_repo_url = source.repo_url
+            session.commit()
+            # The archive is downloaded once and uploaded only when a new
+            # snapshot is actually created.
+            source_archive = client.archive(
+                owner, repo, commit, max_bytes=MAX_SOURCE_ARCHIVE_BYTES
+            )
+            validation_result = _validate_source_setup(
+                source_archive,
+                prerequisites=runtime_prerequisites,
+                repo_url=source_repo_url,
+                requested_ref=ref,
+                commit=commit,
+            )
+            generated_assets, generated_files = _generated_assets_from_load_test(
+                validation_result
+            )
+        else:
+            generated_assets, generated_files = _generated_source_assets(source)
         _check_generated_conflicts(scan.assets, generated_assets, blobs, generated_files)
-        selected = _select_assets(
-            scan=scan,
-            blobs=blobs,
-            paths=paths,
-            types=types,
-            generated_assets=generated_assets,
-            generated_files=generated_files,
-        )
+        try:
+            selected = _select_assets(
+                scan=scan,
+                blobs=blobs,
+                paths=paths,
+                types=types,
+                generated_assets=generated_assets,
+                generated_files=generated_files,
+            )
+        except AgentAssetError as error:
+            missing = (
+                _expected_generated_selection_error(error, paths, expected_generated)
+                if source_mode
+                else []
+            )
+            if not missing:
+                raise
+            validation_log = _validation_log_tail(validation_result or {})
+            message = (
+                "按所选版本构建资产失败（阶段：init，commit "
+                f"{commit[:12]}）：初始化成功但未生成所选资产："
+                + "、".join(missing[:5])
+            )
+            if validation_log and validation_log not in message:
+                message = f"{message}\n{validation_log}"
+            raise AgentAssetError(
+                "asset_source_init_incomplete",
+                message,
+                status=422,
+                details={
+                    "asset_phase": "init",
+                    "resolved_commit": commit,
+                    "missing": missing[:20],
+                    "log_tail": validation_log,
+                },
+            ) from error
         selected = _merge_generated_assets(selected, generated_assets)
-        runtime_prerequisites = dict(source.runtime_prerequisites_json or {})
-        source_mode = bool(runtime_prerequisites)
         install_command = str(runtime_prerequisites.get("install_command") or "")
         runtime_artifact_urls = extract_artifact_urls(install_command)
         digest_ok = _selection_digest(
@@ -2199,6 +2556,12 @@ def resolve_assets(
                     pending_digest = legacy_digest
                 elif legacy_artifacts:
                     existing = legacy
+        if existing is not None and not _snapshot_validation_matches(
+            existing, commit=commit, source_mode=source_mode
+        ):
+            # Defensive: a snapshot without current validation must be
+            # re-resolved and validated instead of reused.
+            existing = None
         if existing is not None:
             # A repeated resolve is still a successful scan: keep the source
             # view consistent even when no new bundle is written. Backfill the
@@ -2227,6 +2590,12 @@ def resolve_assets(
                     AgentAssetSnapshot.selection_digest == pending_digest,
                 )
             )
+        if pending is not None and not _snapshot_validation_matches(
+            pending, commit=commit, source_mode=source_mode
+        ):
+            # The pending artifact retry must also be validated at this commit.
+            pending = None
+            pending_digest = None
 
         snapshot_id = new_id()
         store = object_store or _object_store(settings)
@@ -2271,13 +2640,10 @@ def resolve_assets(
         # a CLI-generated source. Its generated `.claude` tree depends on the
         # selected ref, so evaluation must rebuild it from the resolved commit
         # instead of injecting the load-test snapshot generated from the
-        # default branch.
-        source_archive: bytes | None = None
+        # default branch. Issue #488: the archive was downloaded before
+        # validation; upload it only now that a new snapshot will be written.
         source_archive_key: str | None = None
-        if source_mode:
-            source_archive = client.archive(
-                owner, repo, commit, max_bytes=MAX_SOURCE_ARCHIVE_BYTES
-            )
+        if source_mode and source_archive is not None:
             source_archive_key = _source_archive_key(
                 str(DEFAULT_TENANT_ID), owner, repo, commit
             )
@@ -2335,7 +2701,23 @@ def resolve_assets(
                 field="asset_snapshot",
             ) from error
 
-        load_test = load_test_view(source.load_test_json or {})
+        # Issue #488: a source-mode snapshot freezes the load test that actually
+        # ran at the resolved commit; the source's stored result stays the
+        # operator's default-ref record and is never overwritten here.
+        load_test = load_test_view(
+            validation_result if source_mode else (source.load_test_json or {})
+        )
+        source_validation = (
+            {
+                "version": SOURCE_VALIDATION_VERSION,
+                "resolved_commit": commit,
+                "status": "passed",
+                "ran_at": (validation_result or {}).get("ran_at"),
+                "duration_seconds": (validation_result or {}).get("duration_seconds"),
+            }
+            if source_mode
+            else None
+        )
         manifest = {
             "schema_version": ASSET_BUNDLE_SCHEMA,
             "files": [
@@ -2357,6 +2739,10 @@ def resolve_assets(
             "resolved_commit": commit,
             "runtime_prerequisites": runtime_prerequisites,
             "load_test": load_test,
+            # Issue #488: record that the generated assets were produced by
+            # install+init at this exact commit. Omitted for non-source
+            # snapshots so their manifest shape stays unchanged.
+            **({"source_validation": source_validation} if source_validation else {}),
             # M8-10: the runner consumes this from the frozen run payload, so
             # freeze it here with the rest of the preparation inputs.
             "runtime_setup": runtime_setup_view(
