@@ -69,6 +69,18 @@ ASSET_OVERRIDE_MAX_REF_LENGTH = 200
 PASSTHROUGH_ASSET_CODES = frozenset(
     {"asset_path_not_found", "asset_selection_empty", "asset_type_invalid"}
 )
+# Issue #488: resolve-time source validation failures carry a phase and a
+# bounded upstream log. They are launch errors, not preparation input errors,
+# so the launch modal can surface the same code/message (#503 is retryable).
+SOURCE_ASSET_ERROR_CODES = frozenset(
+    {
+        "asset_source_install_failed",
+        "asset_source_init_failed",
+        "asset_source_init_incomplete",
+        "asset_source_validation_timeout",
+        "asset_source_validation_unavailable",
+    }
+)
 # Credential problems make the referenced Git objects unresolvable, so the
 # launch maps them to ``asset_ref_unresolved`` (issue #429 error table).
 UNRESOLVED_REFERENCE_CODES = frozenset({"credential_not_found", "credential_invalid"})
@@ -1004,13 +1016,42 @@ def _resolve_template_assets(
         )
     except TemplateError:
         raise
-    except Exception as error:  # AgentAssetError | GitClientError | network failure
+    except asset_service.AgentAssetError as error:
+        if error.code in SOURCE_ASSET_ERROR_CODES:
+            # Issue #488: keep the phase-aware code, message and bounded
+            # upstream log; the launch modal already renders code + message.
+            raise _source_asset_launch_error(error) from error
+        raise TemplateInvalid(
+            f"资产 Ref 解析失败：{error}",
+            field="asset_ref",
+            code="template_reference_invalid",
+        ) from error
+    except Exception as error:  # GitClientError | network failure
         raise TemplateInvalid(
             f"资产 Ref 解析失败：{error}",
             field="asset_ref",
             code="template_reference_invalid",
         ) from error
     return snapshot.id
+
+
+def _source_asset_launch_error(
+    error: asset_service.AgentAssetError,
+) -> TemplateLaunchError:
+    """Map a resolve-time source validation failure to a launch error.
+
+    The asset domain's code, message (phase + bounded upstream log), details
+    and status are preserved: a 503 integration failure stays retryable and a
+    422 broken source stays actionable in the launch modal.
+    """
+
+    return TemplateLaunchError(
+        str(error),
+        field=error.field,
+        status=error.status,
+        code=error.code,
+        details=dict(error.details or {}),
+    )
 
 
 def _preparation_error(error: Exception) -> TemplateLaunchError:
@@ -1319,6 +1360,8 @@ def _resolve_override_assets(
             settings=settings,
         )
     except asset_service.AgentAssetError as error:
+        if error.code in SOURCE_ASSET_ERROR_CODES:
+            raise _source_asset_launch_error(error) from error
         if error.code in PASSTHROUGH_ASSET_CODES:
             raise TemplateInvalid(
                 str(error),

@@ -7,6 +7,7 @@ Snapshot bundles use the local S3 stub so the real presigned PUT/GET path runs.
 
 from __future__ import annotations
 
+import base64
 import gzip
 import hashlib
 import io
@@ -250,7 +251,9 @@ def test_resolve_caches_the_install_command_tarball_without_a_global_manifest(
     seeded: Session,
     fake_git: FakeRepo,
     asset_store,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    install_fake_setup(monkeypatch, files_by_command=CODESPEC_GENERATED_FILES)
     server = ThreadingHTTPServer(("127.0.0.1", 0), _CliTarballHandler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -320,6 +323,7 @@ def test_resolve_retries_a_failed_artifact_cache_once(
     asset_store,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    install_fake_setup(monkeypatch, files_by_command=CODESPEC_GENERATED_FILES)
     server = ThreadingHTTPServer(("127.0.0.1", 0), _CliTarballHandler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -662,6 +666,16 @@ GENERATED_FILES = {
     }
 }
 
+# Issue #488: the artifact-cache tests configure a different init command, so
+# their resolve-time validation needs its own fake generated tree (the Git
+# scan already owns `.claude/commands/opsx/propose.md`, so use a fresh path).
+CODESPEC_INIT_COMMAND = "codespec init --tools claude"
+CODESPEC_GENERATED_FILES = {
+    CODESPEC_INIT_COMMAND: {
+        ".claude/commands/codespec/apply.md": "# codespec apply\n",
+    }
+}
+
 
 def _write_generated(root: Path, files: dict[str, str]) -> None:
     for relative, content in files.items():
@@ -675,14 +689,22 @@ def install_fake_setup(
     *,
     files_by_command: dict[str, dict[str, str]] | None = None,
     returncode: int = 0,
+    returncodes_by_command: dict[str, int] | None = None,
     error: Exception | None = None,
     stdout: str = "setup ok\n",
     stderr: str = "",
+    stderr_by_command: dict[str, str] | None = None,
 ) -> list[dict]:
-    """Replace command execution; optionally materialize generated files in cwd."""
+    """Replace command execution; optionally materialize generated files in cwd.
+
+    Issue #488 needs an install that passes followed by an init that fails, so
+    both the exit code and stderr can be overridden per command.
+    """
 
     calls: list[dict] = []
     files_by_command = files_by_command or {}
+    returncodes_by_command = returncodes_by_command or {}
+    stderr_by_command = stderr_by_command or {}
 
     def fake_setup_command(command: str, *, cwd: str, env: dict[str, str], timeout: int):
         calls.append(
@@ -696,7 +718,11 @@ def install_fake_setup(
         if error is not None:
             raise error
         _write_generated(Path(cwd), files_by_command.get(command, {}))
-        return SimpleNamespace(returncode=returncode, stdout=stdout, stderr=stderr)
+        return SimpleNamespace(
+            returncode=returncodes_by_command.get(command, returncode),
+            stdout=stdout,
+            stderr=stderr_by_command.get(command, stderr),
+        )
 
     monkeypatch.setattr(agent_assets, "run_setup_command", fake_setup_command)
     return calls
@@ -1203,6 +1229,216 @@ def test_resolve_generated_only_source_selects_generated_paths(
         "command",
         "subagent",
     }
+
+
+def test_resolve_source_mode_validates_init_and_fails_before_snapshot(
+    client: TestClient,
+    seeded: Session,
+    monkeypatch: pytest.MonkeyPatch,
+    asset_store: StubObjectStore,
+) -> None:
+    """Issue #488: init runs at the resolved commit before a snapshot exists."""
+
+    _install_plain_repo(monkeypatch)
+    install_fake_setup(monkeypatch, files_by_command=GENERATED_FILES)
+    preview = load_test_preview(client)
+    source = create_generated_source(client, token=preview["load_test_token"])
+    scan_source(client, source["id"])
+    assert seeded.query(AgentAssetSnapshot).count() == 0
+
+    install_fake_setup(
+        monkeypatch,
+        returncodes_by_command={INIT_COMMAND: 1},
+        stderr_by_command={
+            INIT_COMMAND: (
+                "node:fs:442\n"
+                "Error: ENOENT: no such file or directory, open "
+                "'/asset-source/dist/core/templates/workflows/design.md'\n"
+            )
+        },
+    )
+    response = client.post(
+        "/api/v1/agent-assets/resolve",
+        json={
+            "source_id": source["id"],
+            "paths": [".claude/commands/opsx/propose.md"],
+        },
+    )
+    assert response.status_code == 422, response.text
+    error = response.json()["detail"]["error"]
+    assert error["code"] == "asset_source_init_failed"
+    assert "init" in error["message"]
+    assert "design.md" in error["message"]
+    context = error["details"]["context"]
+    assert context["asset_phase"] == "init"
+    assert context["resolved_commit"] == COMMIT_ONE
+    assert "design.md" in context["log_tail"]
+    # The failure happens before any snapshot/bundle is frozen.
+    assert seeded.query(AgentAssetSnapshot).count() == 0
+
+
+def test_resolve_source_mode_rebuilds_generated_assets_from_resolved_commit(
+    client: TestClient,
+    seeded: Session,
+    monkeypatch: pytest.MonkeyPatch,
+    asset_store: StubObjectStore,
+) -> None:
+    """Issue #488: the old load-test content must not masquerade as the current one."""
+
+    _install_plain_repo(monkeypatch)
+    install_fake_setup(monkeypatch, files_by_command=GENERATED_FILES)
+    preview = load_test_preview(client)
+    source = create_generated_source(client, token=preview["load_test_token"])
+    scan_source(client, source["id"])
+
+    install_fake_setup(
+        monkeypatch,
+        files_by_command={
+            INIT_COMMAND: {
+                ".claude/commands/opsx/propose.md": "# fresh propose\n",
+                ".claude/commands/opsx/apply.md": "# fresh apply\n",
+            }
+        },
+    )
+    snapshot = resolve(client, source["id"], [".claude"])["snapshot"]
+    assert snapshot["asset_count"] == 2
+    assert snapshot["manifest"]["load_test"]["generated"] == {
+        "skill": 0,
+        "command": 2,
+        "subagent": 0,
+    }
+    validation = snapshot["manifest"]["source_validation"]
+    assert validation["version"] == agent_assets.SOURCE_VALIDATION_VERSION
+    assert validation["resolved_commit"] == COMMIT_ONE
+    assert validation["status"] == "passed"
+
+    bundle = asset_store.bodies[f"/eval-artifacts/{snapshot['bundle_key']}"]
+    document = json.loads(gzip.decompress(bundle))
+    files = {item["path"]: item for item in document["files"]}
+    assert base64.b64decode(files["commands/opsx/propose.md"]["content_base64"]) == (
+        b"# fresh propose\n"
+    )
+    # The operator's default-ref load test record is not rewritten by resolve.
+    stored_source = seeded.get(AgentAssetSource, source["id"])
+    assert stored_source is not None
+    assert len(stored_source.load_test_json["generated"]) == 4
+
+
+def test_resolve_source_mode_revalidates_after_branch_move(
+    client: TestClient,
+    seeded: Session,
+    monkeypatch: pytest.MonkeyPatch,
+    asset_store: StubObjectStore,
+) -> None:
+    """Issue #488: a moved branch invalidates the previous commit's validation."""
+
+    repo = _install_plain_repo(monkeypatch)
+    calls = install_fake_setup(monkeypatch, files_by_command=GENERATED_FILES)
+    preview = load_test_preview(client)
+    source = create_generated_source(client, token=preview["load_test_token"])
+    scan_source(client, source["id"])
+
+    first = resolve(client, source["id"], [".claude"])
+    calls_after_first = len(calls)
+    assert first["created"] is True
+    assert first["snapshot"]["manifest"]["source_validation"]["resolved_commit"] == COMMIT_ONE
+
+    repo.commit = COMMIT_TWO
+    second = resolve(client, source["id"], [".claude"])
+    assert second["created"] is True
+    assert second["snapshot"]["id"] != first["snapshot"]["id"]
+    assert second["snapshot"]["manifest"]["source_validation"]["resolved_commit"] == COMMIT_TWO
+    # install+init ran again for the new commit.
+    assert len(calls) == calls_after_first + 2
+    assert seeded.query(AgentAssetSnapshot).count() == 2
+
+
+def test_resolve_source_mode_reports_init_incomplete_for_missing_generated_selection(
+    client: TestClient,
+    seeded: Session,
+    monkeypatch: pytest.MonkeyPatch,
+    asset_store: StubObjectStore,
+) -> None:
+    """An init that produces nothing only fails when the selection needs it."""
+
+    _install_plain_repo(monkeypatch)
+    install_fake_setup(monkeypatch, files_by_command=GENERATED_FILES)
+    preview = load_test_preview(client)
+    source = create_generated_source(client, token=preview["load_test_token"])
+    scan_source(client, source["id"])
+
+    # init succeeds but generates no assets; the Git-scanned skill still works.
+    install_fake_setup(monkeypatch, files_by_command={})
+    git_snapshot = resolve(client, source["id"], ["skills/plain"])["snapshot"]
+    assert git_snapshot["asset_count"] == 1
+    assert git_snapshot["manifest"]["load_test"]["generated"] == {
+        "skill": 0,
+        "command": 0,
+        "subagent": 0,
+    }
+
+    response = client.post(
+        "/api/v1/agent-assets/resolve",
+        json={
+            "source_id": source["id"],
+            "paths": [".claude/commands/opsx/propose.md"],
+        },
+    )
+    assert response.status_code == 422, response.text
+    error = response.json()["detail"]["error"]
+    assert error["code"] == "asset_source_init_incomplete"
+    assert "init" in error["message"]
+    context = error["details"]["context"]
+    assert context["asset_phase"] == "init"
+    assert context["missing"] == [".claude/commands/opsx/propose.md"]
+
+
+def test_launch_maps_source_init_failure_to_a_launch_error(
+    client: TestClient,
+    seeded: Session,
+    monkeypatch: pytest.MonkeyPatch,
+    asset_store: StubObjectStore,
+) -> None:
+    """Issue #488: a broken source fails the launch, not 100 runner cases."""
+
+    from test_eval_templates import create_template, seed_launch
+
+    _install_plain_repo(monkeypatch)
+    install_fake_setup(monkeypatch, files_by_command=GENERATED_FILES)
+    preview = load_test_preview(client)
+    source = create_generated_source(client, token=preview["load_test_token"])
+    scan_source(client, source["id"])
+
+    ids = seed_launch(seeded)
+    template = create_template(
+        client,
+        ids,
+        asset_source_id=source["id"],
+        asset_ref="main-copy-ar",
+        asset_paths=[".claude/commands/opsx/propose.md"],
+    )
+    install_fake_setup(
+        monkeypatch,
+        returncodes_by_command={INIT_COMMAND: 1},
+        stderr_by_command={
+            INIT_COMMAND: (
+                "Error: ENOENT: no such file or directory, open "
+                "'/asset-source/dist/core/templates/workflows/design.md'\n"
+            )
+        },
+    )
+    response = client.post(
+        f"/api/v1/eval-templates/{template['id']}/launch",
+        headers={"Idempotency-Key": "source-init-failure"},
+        json={},
+    )
+    assert response.status_code == 422, response.text
+    error = response.json()["detail"]["error"]
+    assert error["code"] == "asset_source_init_failed"
+    assert "init" in error["message"]
+    assert "design.md" in error["message"]
+    assert error["details"]["asset_phase"] == "init"
+    assert seeded.query(EvalRun).count() == 0
 
 
 def test_resolve_generated_asset_conflict_with_git_scan_fails_clearly(
