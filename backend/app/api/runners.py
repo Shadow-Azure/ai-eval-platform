@@ -157,7 +157,11 @@ def runner_tarball(
             status_code=404,
             detail=error_detail("runner_tarball_not_found", "Runner 安装包不存在"),
         )
-    store = object_store_from_settings(settings)
+    # Issue #489: spot instances all share the API's region/VPC, so read the
+    # private object through the internal Aliyun endpoint; the public endpoint
+    # would bill one egress copy per spot download. Non-Aliyun deployments keep
+    # their configured endpoint because the internal one cannot be derived.
+    store = object_store_from_settings(settings, internal=True)
     if store is None:
         raise HTTPException(
             status_code=503,
