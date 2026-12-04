@@ -1249,6 +1249,7 @@ def test_resolve_source_mode_validates_init_and_fails_before_snapshot(
     install_fake_setup(
         monkeypatch,
         returncodes_by_command={INIT_COMMAND: 1},
+        stdout="",
         stderr_by_command={
             INIT_COMMAND: (
                 "node:fs:442\n"
@@ -1269,12 +1270,244 @@ def test_resolve_source_mode_validates_init_and_fails_before_snapshot(
     assert error["code"] == "asset_source_init_failed"
     assert "init" in error["message"]
     assert "design.md" in error["message"]
+    # The banner's first line is the init diagnostic, not the install stdout.
+    assert "setup ok" not in error["message"].splitlines()[0]
     context = error["details"]["context"]
     assert context["asset_phase"] == "init"
     assert context["resolved_commit"] == COMMIT_ONE
     assert "design.md" in context["log_tail"]
     # The failure happens before any snapshot/bundle is frozen.
     assert seeded.query(AgentAssetSnapshot).count() == 0
+
+
+def test_resolve_source_mode_reports_install_failure(
+    client: TestClient,
+    seeded: Session,
+    monkeypatch: pytest.MonkeyPatch,
+    asset_store: StubObjectStore,
+) -> None:
+    """Issue #488: a deterministic install failure is a permanent launch error."""
+
+    _install_plain_repo(monkeypatch)
+    install_fake_setup(monkeypatch, files_by_command=GENERATED_FILES)
+    preview = load_test_preview(client)
+    source = create_generated_source(client, token=preview["load_test_token"])
+    scan_source(client, source["id"])
+
+    install_fake_setup(
+        monkeypatch,
+        returncodes_by_command={INSTALL_COMMAND: 1},
+        stdout="",
+        stderr_by_command={INSTALL_COMMAND: "npm ERR! code ELIFECYCLE\n"},
+    )
+    response = client.post(
+        "/api/v1/agent-assets/resolve",
+        json={
+            "source_id": source["id"],
+            "paths": [".claude/commands/opsx/propose.md"],
+        },
+    )
+    assert response.status_code == 422, response.text
+    error = response.json()["detail"]["error"]
+    assert error["code"] == "asset_source_install_failed"
+    context = error["details"]["context"]
+    assert context["asset_phase"] == "install"
+    assert context["resolved_commit"] == COMMIT_ONE
+    assert seeded.query(AgentAssetSnapshot).count() == 0
+
+
+def test_resolve_source_mode_retries_transient_install_failure(
+    client: TestClient,
+    seeded: Session,
+    monkeypatch: pytest.MonkeyPatch,
+    asset_store: StubObjectStore,
+) -> None:
+    """Issue #488: an npm/network blip must stay retryable, not permanent."""
+
+    _install_plain_repo(monkeypatch)
+    install_fake_setup(monkeypatch, files_by_command=GENERATED_FILES)
+    preview = load_test_preview(client)
+    source = create_generated_source(client, token=preview["load_test_token"])
+    scan_source(client, source["id"])
+
+    install_fake_setup(
+        monkeypatch,
+        returncodes_by_command={INSTALL_COMMAND: 1},
+        stdout="",
+        stderr_by_command={
+            INSTALL_COMMAND: "npm ERR! network request failed\nETIMEDOUT\n"
+        },
+    )
+    response = client.post(
+        "/api/v1/agent-assets/resolve",
+        json={
+            "source_id": source["id"],
+            "paths": [".claude/commands/opsx/propose.md"],
+        },
+    )
+    assert response.status_code == 503, response.text
+    error = response.json()["detail"]["error"]
+    assert error["code"] == "asset_source_validation_unavailable"
+    context = error["details"]["context"]
+    assert context["asset_phase"] == "install"
+    assert context["retryable"] is True
+    assert seeded.query(AgentAssetSnapshot).count() == 0
+
+
+def test_resolve_source_mode_timeout_is_retryable(
+    client: TestClient,
+    seeded: Session,
+    monkeypatch: pytest.MonkeyPatch,
+    asset_store: StubObjectStore,
+) -> None:
+    """Issue #488: a command timeout maps to the retryable validation code."""
+
+    _install_plain_repo(monkeypatch)
+    install_fake_setup(monkeypatch, files_by_command=GENERATED_FILES)
+    preview = load_test_preview(client)
+    source = create_generated_source(client, token=preview["load_test_token"])
+    scan_source(client, source["id"])
+
+    install_fake_setup(
+        monkeypatch,
+        error=subprocess.TimeoutExpired("npm", 1),
+    )
+    response = client.post(
+        "/api/v1/agent-assets/resolve",
+        json={
+            "source_id": source["id"],
+            "paths": [".claude/commands/opsx/propose.md"],
+        },
+    )
+    assert response.status_code == 503, response.text
+    error = response.json()["detail"]["error"]
+    assert error["code"] == "asset_source_validation_timeout"
+    context = error["details"]["context"]
+    assert context["retryable"] is True
+    assert seeded.query(AgentAssetSnapshot).count() == 0
+
+
+def test_source_mode_legacy_snapshot_without_validation_is_not_reused(
+    client: TestClient,
+    seeded: Session,
+    monkeypatch: pytest.MonkeyPatch,
+    asset_store: StubObjectStore,
+) -> None:
+    """Issue #488: the pre-fix snapshot shape cannot satisfy a new resolve."""
+
+    _install_plain_repo(monkeypatch)
+    install_fake_setup(monkeypatch, files_by_command=GENERATED_FILES)
+    preview = load_test_preview(client)
+    source = create_generated_source(client, token=preview["load_test_token"])
+    scan_source(client, source["id"])
+
+    first = resolve(client, source["id"], [".claude"])["snapshot"]
+    stale = seeded.get(AgentAssetSnapshot, first["id"])
+    assert stale is not None
+    stale.request_digest = "sha256:legacy"
+    stale.selection_digest = "sha256:legacy"
+    manifest = dict(stale.manifest_json or {})
+    manifest.pop("source_validation", None)
+    stale.manifest_json = manifest
+    seeded.commit()
+
+    second = resolve(client, source["id"], [".claude"])
+    assert second["created"] is True
+    assert second["snapshot"]["id"] != first["id"]
+    assert second["snapshot"]["manifest"]["source_validation"]["resolved_commit"] == COMMIT_ONE
+
+
+def test_resolve_source_mode_maps_missing_claude_selection_to_incomplete(
+    client: TestClient,
+    seeded: Session,
+    monkeypatch: pytest.MonkeyPatch,
+    asset_store: StubObjectStore,
+) -> None:
+    """Issue #488: a never-load-tested source still reports init incomplete."""
+
+    _install_repo(monkeypatch, {})
+    install_fake_setup(monkeypatch, files_by_command={})
+    source = create_generated_source(client)
+    scan_source(client, source["id"])
+
+    path = ".claude/commands/opsx/propose.md"
+    response = client.post(
+        "/api/v1/agent-assets/resolve",
+        json={
+            "source_id": source["id"],
+            "paths": [path],
+            "types": {path: "command"},
+        },
+    )
+    assert response.status_code == 422, response.text
+    error = response.json()["detail"]["error"]
+    assert error["code"] == "asset_source_init_incomplete"
+    context = error["details"]["context"]
+    assert context["asset_phase"] == "init"
+    assert context["missing"] == [path]
+    assert seeded.query(AgentAssetSnapshot).count() == 0
+
+
+def test_async_launch_records_source_validation_details(
+    client: TestClient,
+    seeded: Session,
+    engine,
+    monkeypatch: pytest.MonkeyPatch,
+    asset_store: StubObjectStore,
+) -> None:
+    """Issue #488: async launch keeps the asset phase distinct from launch phase."""
+
+    from app.models import EvalLaunch
+    from app.services import eval_launches as launch_service
+    from test_eval_templates import create_template, seed_launch
+
+    _install_plain_repo(monkeypatch)
+    install_fake_setup(monkeypatch, files_by_command=GENERATED_FILES)
+    preview = load_test_preview(client)
+    source = create_generated_source(client, token=preview["load_test_token"])
+    scan_source(client, source["id"])
+    ids = seed_launch(seeded)
+    template = create_template(
+        client,
+        ids,
+        asset_source_id=source["id"],
+        asset_ref="main-copy-ar",
+        asset_paths=[".claude/commands/opsx/propose.md"],
+    )
+
+    install_fake_setup(
+        monkeypatch,
+        returncodes_by_command={INIT_COMMAND: 1},
+        stdout="",
+        stderr_by_command={
+            INIT_COMMAND: "Error: ENOENT: no such file or directory, open 'design.md'\n"
+        },
+    )
+    response = client.post(
+        f"/api/v1/eval-templates/{template['id']}/launch",
+        headers={"Prefer": "respond-async", "Idempotency-Key": "source-init-async"},
+        json={},
+    )
+    assert response.status_code == 202, response.text
+    launch_id = response.json()["launch_id"]
+
+    seeded.expire_all()
+    launch = seeded.get(EvalLaunch, launch_id)
+    if launch is None or launch.phase not in ("failed", "done"):
+        launch_service.execute_launch(
+            launch_id,
+            database_url=engine.url.render_as_string(hide_password=False),
+        )
+        seeded.expire_all()
+        launch = seeded.get(EvalLaunch, launch_id)
+    assert launch is not None
+    assert launch.phase == "failed"
+    assert launch.error_code == "asset_source_init_failed"
+    details = launch.error_details_json or {}
+    assert details["phase"] == "resolving_assets"
+    assert details["asset_phase"] == "init"
+    assert "ENOENT" in (details.get("log_tail") or "")
+    assert seeded.query(EvalRun).count() == 0
 
 
 def test_resolve_source_mode_rebuilds_generated_assets_from_resolved_commit(

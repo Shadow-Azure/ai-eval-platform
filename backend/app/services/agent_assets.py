@@ -82,7 +82,10 @@ MAX_LOAD_TEST_LOG_TAIL = 20_000
 # entries are re-resolved exactly once instead of being reused as if they had
 # been validated at the current commit.
 SOURCE_VALIDATION_VERSION = 1
-SOURCE_VALIDATION_TIMEOUT_SECONDS = 300
+# Issue #488: install+init each get 240s, so the worst case (480s) stays below
+# the 600s launch timeout and a slow source surfaces the phase-aware validation
+# error instead of a generic launch_timeout.
+SOURCE_VALIDATION_TIMEOUT_SECONDS = 240
 MAX_SOURCE_VALIDATION_LOG_CHARS = 2000
 RUNTIME_PREREQUISITE_KEYS = ("install_command", "init_command", "runtime")
 DEFAULT_SHELL_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
@@ -459,12 +462,22 @@ def _log_tail(chunks: list[str]) -> str:
     return text[-MAX_LOAD_TEST_LOG_TAIL:]
 
 
-def _append_command_log(chunks: list[str], phase: str, command: str, output: str) -> None:
+def _append_command_log(
+    chunks: list[str],
+    phase: str,
+    command: str,
+    output: str,
+    *,
+    include_command: bool = True,
+) -> None:
+    # Resolve-time validation hides the command text: the admin-only load-test
+    # endpoints keep it, but a launch error must not echo the install command.
+    header = f"$ {phase}: {command}" if include_command else f"$ {phase}:"
     body = (output or "").strip()
     if body:
-        chunks.append(f"$ {phase}: {command}\n{body}")
+        chunks.append(f"{header}\n{body}")
     else:
-        chunks.append(f"$ {phase}: {command}")
+        chunks.append(header)
 
 
 def _load_test_budget() -> dict[str, int]:
@@ -750,6 +763,7 @@ def _execute_load_test(
     runner=None,
     timeout: int = LOAD_TEST_TIMEOUT_SECONDS,
     require_generated: bool = True,
+    include_command: bool = True,
 ) -> tuple[dict[str, Any], bool]:
     """Run install then init in a temp HOME and scan the generated assets.
 
@@ -794,6 +808,7 @@ def _execute_load_test(
             "PATH": os.environ.get("PATH") or DEFAULT_SHELL_PATH,
         }
         for phase, command in (("install", install_command), ("init", init_command)):
+            header = f"$ {phase}: {command}" if include_command else f"$ {phase}:"
             try:
                 completed = runner(
                     command,
@@ -805,15 +820,13 @@ def _execute_load_test(
                 status = "failed"
                 error = "load_test_timeout"
                 infrastructure_error = True
-                chunks.append(
-                    f"$ {phase}: {command}\n超时（{timeout}s）"
-                )
+                chunks.append(f"{header}\n超时（{timeout}s）")
                 break
             except (OSError, subprocess.SubprocessError) as exc:
                 status = "failed"
                 error = "load_test_execution_failed"
                 infrastructure_error = True
-                chunks.append(f"$ {phase}: {command}\n执行失败：{exc}")
+                chunks.append(f"{header}\n执行失败：{exc}")
                 break
             output = "\n".join(
                 part.strip()
@@ -823,7 +836,9 @@ def _execute_load_test(
                 )
                 if part and part.strip()
             )
-            _append_command_log(chunks, phase, command, output)
+            _append_command_log(
+                chunks, phase, command, output, include_command=include_command
+            )
             if int(getattr(completed, "returncode", 1)) != 0:
                 status = "failed"
                 error = f"{phase}_command_failed"
@@ -941,12 +956,25 @@ def _validation_log_tail(result: dict[str, Any]) -> str:
 
 
 def _validation_diagnostic_line(log_tail: str) -> str:
-    """The first non-command output line, so the error is actionable at a glance."""
+    """The first output line after the last phase marker.
 
-    for line in log_tail.splitlines():
-        stripped = line.strip()
-        if stripped and not stripped.startswith("$ "):
-            return stripped
+    The load-test tail starts with the install chunk, so scanning from the top
+    would report install stdout as the "cause" of an init failure. Find the
+    last ``$ install:``/``$ init:`` marker and use the first non-command line
+    after it.
+    """
+
+    lines = [line.strip() for line in log_tail.splitlines()]
+    start = 0
+    for index, line in enumerate(lines):
+        if line.startswith("$ install:") or line.startswith("$ init:"):
+            start = index + 1
+    for line in lines[start:]:
+        if line and not line.startswith("$ "):
+            return line
+    for line in reversed(lines):
+        if line and not line.startswith("$ "):
+            return line
     return "未提供上游输出"
 
 
@@ -960,6 +988,30 @@ def _validation_phase(log_tail: str) -> str:
         if stripped.startswith("$ init:"):
             return "init"
     return "init"
+
+
+_INSTALL_TRANSIENT_MARKERS = (
+    "econnreset",
+    "etimedout",
+    "eai_again",
+    "enotfound",
+    "npm err! network",
+    "network request",
+    "socket hang up",
+    "fetch failed",
+    "tls",
+    "429",
+    "502",
+    "503",
+    "504",
+)
+
+
+def _install_failure_is_transient(tail: str) -> bool:
+    """Whether an install failure looks like a retryable network/npm blip."""
+
+    lowered = tail.lower()
+    return any(marker in lowered for marker in _INSTALL_TRANSIENT_MARKERS)
 
 
 def _source_validation_failure(
@@ -977,11 +1029,21 @@ def _source_validation_failure(
         # The shell could not even start: infrastructure, not a source bug.
         code, status, retryable = "asset_source_validation_unavailable", 503, True
     elif error == "install_command_failed":
-        code, status, phase = "asset_source_install_failed", 422, "install"
+        if _install_failure_is_transient(tail):
+            # A transient npm/CDN/network failure must stay retryable; the
+            # deterministic build error keeps the permanent install code.
+            code, status, retryable, phase = (
+                "asset_source_validation_unavailable",
+                503,
+                True,
+                "install",
+            )
+        else:
+            code, status, phase = "asset_source_install_failed", 422, "install"
     elif error == "init_command_failed":
         code, status, phase = "asset_source_init_failed", 422, "init"
     else:
-        # ``no_generated_assets`` or a generated-tree scan failure.
+        # A command-output/scan failure; no generated selection can exist.
         code, status, phase = "asset_source_init_incomplete", 422, "init"
     diagnostic = _validation_diagnostic_line(tail)
     message = (
@@ -1029,6 +1091,7 @@ def _validate_source_setup(
             source_dir=source_root,
             timeout=SOURCE_VALIDATION_TIMEOUT_SECONDS,
             require_generated=False,
+            include_command=False,
         )
     if result.get("status") != "passed":
         raise _source_validation_failure(result, commit)
@@ -1185,7 +1248,7 @@ def _expected_generated_selection_error(
     concrete missing paths.
     """
 
-    if not expected_paths or error.code not in (
+    if error.code not in (
         "asset_path_not_found",
         "skill_manifest_missing",
         "asset_type_unresolved",
@@ -1193,6 +1256,17 @@ def _expected_generated_selection_error(
         return []
     failing = str((error.details or {}).get("path") or "").strip().strip("/")
     candidates = [failing, *(str(path or "").strip().strip("/") for path in requested_paths)]
+    if not expected_paths:
+        # A source that was never successfully load-tested has no stored
+        # generated path to compare with. A ``.claude`` selection is still
+        # init-owned, so report it as incomplete rather than a generic miss.
+        return sorted(
+            {
+                candidate
+                for candidate in candidates
+                if candidate == ".claude" or candidate.startswith(".claude/")
+            }
+        )
     missing: set[str] = set()
     for candidate in candidates:
         if not candidate:
@@ -2373,8 +2447,12 @@ def resolve_assets(
         source_archive: bytes | None = None
         expected_generated = _stated_generated_paths(source) if source_mode else set()
         if source_mode:
-            # Issue #488: validate install+init at the resolved commit and use
-            # the fresh generated assets for selection, digests and packaging.
+            # Issue #488: validation runs install/init for up to 240s per
+            # command. Release the read transaction first so the API worker
+            # does not sit idle-in-transaction for the whole build; the source
+            # fields needed below are captured before the commit.
+            source_repo_url = source.repo_url
+            session.commit()
             # The archive is downloaded once and uploaded only when a new
             # snapshot is actually created.
             source_archive = client.archive(
@@ -2383,7 +2461,7 @@ def resolve_assets(
             validation_result = _validate_source_setup(
                 source_archive,
                 prerequisites=runtime_prerequisites,
-                repo_url=source.repo_url,
+                repo_url=source_repo_url,
                 requested_ref=ref,
                 commit=commit,
             )
