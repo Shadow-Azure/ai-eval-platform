@@ -1709,3 +1709,274 @@ def test_source_load_test_requires_configured_prerequisites(
     response = client.post(f"/api/v1/agent-asset-sources/{source['id']}/load-test")
     assert response.status_code == 422
     assert response.json()["detail"]["error"]["code"] == "runtime_prerequisites_required"
+
+
+# ---------------------------------------------------------------------------
+# Issue #493: base + overlay effective snapshots
+# ---------------------------------------------------------------------------
+
+LAYER_BASE_COMMIT = "1" * 40
+LAYER_OVERLAY_COMMIT = "2" * 40
+
+
+class CommitRepoClient:
+    """Serve a different file tree per explicit commit, for layer tests."""
+
+    def __init__(self, repos: dict[str, dict[str, bytes]]) -> None:
+        self.repos = repos
+        self.blobs = {
+            f"{commit}:{path}": content
+            for commit, files in repos.items()
+            for path, content in files.items()
+        }
+
+    def close(self) -> None:
+        return None
+
+    def resolve_commit(self, owner: str, repo: str, ref: str) -> str:
+        return ref
+
+    def tree(self, owner: str, repo: str, commit: str) -> list[TreeEntry]:
+        return [
+            TreeEntry(
+                path=path,
+                entry_type="blob",
+                sha=f"{commit}:{path}",
+                size=len(content),
+            )
+            for path, content in self.repos[commit].items()
+        ]
+
+    def blob(self, owner: str, repo: str, sha: str) -> bytes:
+        return self.blobs[sha]
+
+
+def install_commit_repos(
+    monkeypatch: pytest.MonkeyPatch, repos: dict[str, dict[str, bytes]]
+) -> CommitRepoClient:
+    client = CommitRepoClient(repos)
+    monkeypatch.setattr(
+        agent_assets,
+        "GitHubClient",
+        lambda **_kwargs: client,
+    )
+    return client
+
+
+def _resolve_layer(
+    session: Session,
+    source_id: str,
+    *,
+    ref: str,
+    paths: list[str],
+) -> AgentAssetSnapshot:
+    snapshot, _assets, _created = agent_assets.resolve_assets(
+        session,
+        source_id=source_id,
+        requested_ref=ref,
+        paths=paths,
+        runtime_key="claude-code",
+        created_by="tester",
+        settings=get_settings(),
+    )
+    return snapshot
+
+
+def _layer_sources(client: TestClient) -> tuple[dict, dict]:
+    base = create_source(
+        client,
+        name="layer-base",
+        repo_url="https://github.com/acme/base-assets",
+    )
+    overlay = create_source(
+        client,
+        name="layer-overlay",
+        repo_url="https://github.com/acme/overlay-assets",
+    )
+    return base, overlay
+
+
+def _layer_repos() -> dict[str, dict[str, bytes]]:
+    base = {
+        "skills/base-only/SKILL.md": b"---\nname: base-only\n---\n# base\n",
+        "skills/shared/SKILL.md": b"---\nname: shared\n---\n# base shared\n",
+        "skills/shared/old.md": b"base old\n",
+        ".claude/agents/reviewer.md": (
+            b"---\nname: reviewer\ndescription: Base reviewer\n---\n# base reviewer\n"
+        ),
+        ".claude/commands/ship.md": b"# base ship\n",
+    }
+    overlay = {
+        "skills/shared/SKILL.md": b"---\nname: shared\n---\n# overlay shared\n",
+        "skills/shared/new.md": b"overlay new\n",
+        "skills/overlay-only/SKILL.md": b"---\nname: overlay-only\n---\n# overlay\n",
+        # Same frontmatter name at a different filename: identity, not path,
+        # decides that this replaces the base reviewer.
+        ".claude/agents/reviewer-v2.md": (
+            b"---\nname: reviewer\ndescription: Overlay reviewer\n---\n# overlay reviewer\n"
+        ),
+        ".claude/commands/ship.md": b"# overlay ship\n",
+    }
+    return {LAYER_BASE_COMMIT: base, LAYER_OVERLAY_COMMIT: overlay}
+
+
+def test_merge_layers_overlays_by_identity_and_keeps_provenance(
+    client: TestClient,
+    seeded: Session,
+    monkeypatch: pytest.MonkeyPatch,
+    asset_store: StubObjectStore,
+) -> None:
+    install_commit_repos(monkeypatch, _layer_repos())
+    base_source, overlay_source = _layer_sources(client)
+    base = _resolve_layer(
+        seeded,
+        base_source["id"],
+        ref=LAYER_BASE_COMMIT,
+        paths=["skills", ".claude"],
+    )
+    overlay = _resolve_layer(
+        seeded,
+        overlay_source["id"],
+        ref=LAYER_OVERLAY_COMMIT,
+        paths=["skills", ".claude"],
+    )
+
+    effective, assets, created = agent_assets.merge_asset_layers(
+        seeded,
+        base_snapshot_id=base.id,
+        overlay_snapshot_id=overlay.id,
+        runtime_key="claude-code",
+        created_by="tester",
+        settings=get_settings(),
+    )
+    assert created is True
+    manifest = effective.manifest_json
+    assert manifest["source_mode"] is False
+    assert manifest["asset_layers"]["base"]["asset_snapshot_id"] == base.id
+    assert manifest["asset_layers"]["overlay"]["asset_snapshot_id"] == overlay.id
+
+    by_name = {asset.name: asset for asset in assets}
+    # The overlay's shared skill replaces the base directory wholesale: the
+    # base-only extra file must not survive.
+    shared = by_name["shared"]
+    shared_paths = {item["path"] for item in shared.metadata_json["files"]}
+    assert "skills/shared/SKILL.md" in shared_paths
+    assert "skills/shared/new.md" in shared_paths
+    assert "skills/shared/old.md" not in shared_paths
+    assert shared.metadata_json["layer"] == "overlay"
+    assert shared.metadata_json["source_id"] == overlay_source["id"]
+    assert shared.metadata_json["resolved_commit"] == LAYER_OVERLAY_COMMIT
+    # Base-only assets remain, and the overlay-only skill is added.
+    assert "base-only" in by_name
+    assert "overlay-only" in by_name
+    # Subagent identity is frontmatter name: the overlay file replaces the
+    # base reviewer even though its filename differs.
+    reviewer = by_name["reviewer-v2"]
+    reviewer_files = {item["path"] for item in reviewer.metadata_json["files"]}
+    assert reviewer_files == {"agents/reviewer-v2.md"}
+    assert reviewer.metadata_json["layer"] == "overlay"
+    # Command overlay wins at the same destination.
+    ship = by_name["ship"]
+    assert {item["path"] for item in ship.metadata_json["files"]} == {"commands/ship.md"}
+    assert ship.metadata_json["layer"] == "overlay"
+
+    bundle = asset_store.bodies[f"/eval-artifacts/{effective.bundle_key}"]
+    document = json.loads(gzip.decompress(bundle))
+    files = {item["path"] for item in document["files"]}
+    assert "skills/shared/old.md" not in files
+    assert "skills/shared/new.md" in files
+    assert "agents/reviewer.md" not in files
+    assert "agents/reviewer-v2.md" in files
+
+    # A second merge with the same layers is cached: no duplicate snapshot.
+    again, _same_assets, created_again = agent_assets.merge_asset_layers(
+        seeded,
+        base_snapshot_id=base.id,
+        overlay_snapshot_id=overlay.id,
+        runtime_key="claude-code",
+        created_by="tester",
+        settings=get_settings(),
+    )
+    assert created_again is False
+    assert again.id == effective.id
+
+
+def test_merge_layers_rejects_duplicate_agent_names_within_one_layer(
+    client: TestClient,
+    seeded: Session,
+    monkeypatch: pytest.MonkeyPatch,
+    asset_store: StubObjectStore,
+) -> None:
+    base = {
+        "skills/only/SKILL.md": b"---\nname: only\n---\n# only\n",
+    }
+    overlay = {
+        "skills/only/SKILL.md": b"---\nname: only\n---\n# overlay\n",
+        ".claude/agents/reviewer-a.md": b"---\nname: reviewer\n---\n# a\n",
+        ".claude/agents/reviewer-b.md": b"---\nname: reviewer\n---\n# b\n",
+    }
+    install_commit_repos(
+        monkeypatch, {LAYER_BASE_COMMIT: base, LAYER_OVERLAY_COMMIT: overlay}
+    )
+    base_source, overlay_source = _layer_sources(client)
+    base_snapshot = _resolve_layer(
+        seeded, base_source["id"], ref=LAYER_BASE_COMMIT, paths=["skills"]
+    )
+    overlay_snapshot = _resolve_layer(
+        seeded,
+        overlay_source["id"],
+        ref=LAYER_OVERLAY_COMMIT,
+        paths=["skills", ".claude"],
+    )
+
+    with pytest.raises(agent_assets.AgentAssetError) as error:
+        agent_assets.merge_asset_layers(
+            seeded,
+            base_snapshot_id=base_snapshot.id,
+            overlay_snapshot_id=overlay_snapshot.id,
+            runtime_key="claude-code",
+            created_by="tester",
+            settings=get_settings(),
+        )
+    assert error.value.code == "asset_layer_merge_conflict"
+    assert error.value.details["layer"] == "overlay"
+    assert error.value.details["asset_type"] == "subagent"
+    assert error.value.details["identity"] == "reviewer"
+
+
+def test_source_validation_cache_is_shared_across_asset_paths(
+    client: TestClient,
+    seeded: Session,
+    monkeypatch: pytest.MonkeyPatch,
+    asset_store: StubObjectStore,
+) -> None:
+    """Issue #493: validation is keyed by source/commit/commands, not paths."""
+
+    _install_plain_repo(monkeypatch)
+    calls = install_fake_setup(monkeypatch, files_by_command=GENERATED_FILES)
+    preview = load_test_preview(client)
+    source = create_generated_source(client, token=preview["load_test_token"])
+    calls.clear()
+
+    first = resolve(client, source["id"], ["skills/plain"])
+    assert first["created"] is True
+    assert [call["command"] for call in calls] == [INSTALL_COMMAND, INIT_COMMAND]
+
+    # A different selection over the same source + commit + commands must not
+    # rebuild the source; it only freezes a new selection from the cached
+    # validation result.
+    second = resolve(
+        client,
+        source["id"],
+        [".claude/commands/opsx/apply.md"],
+        requested_ref="release-copy",
+    )
+    assert second["created"] is True
+    assert second["snapshot"]["id"] != first["snapshot"]["id"]
+    assert [call["command"] for call in calls] == [INSTALL_COMMAND, INIT_COMMAND]
+    assert second["snapshot"]["manifest"]["source_validation"]["status"] == "passed"
+    # A cache hit must not freeze the display ref from the first launch.
+    assert (
+        second["snapshot"]["manifest"]["load_test"]["requested_ref"]
+        == "release-copy"
+    )

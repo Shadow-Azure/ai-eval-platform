@@ -1597,25 +1597,35 @@ def test_launch_asset_override_pins_candidate_commit_and_echoes(
     assert run.asset_snapshot_id == asset["asset_snapshot_id"]
     assert run.asset_override_json["requested"]["commit"] == CANDIDATE_COMMIT
     assert run.asset_override_json["requested"]["ref"] == "refs/heads/candidate"
-    assert run.asset_override_json["effective"] == {
-        "repo_url": SOURCE_REPO,
-        "source_id": source.id,
-        "requested_ref": "refs/heads/candidate",
-        "requested_commit": CANDIDATE_COMMIT,
-        "resolved_commit": CANDIDATE_COMMIT,
-        "asset_snapshot_id": asset["asset_snapshot_id"],
-        "bundle_digest": asset["bundle_digest"],
-        "asset_paths": [SKILL_PATH],
-        "asset_types": {SKILL_PATH: "skill"},
-    }
+    effective = run.asset_override_json["effective"]
+    assert effective["repo_url"] == SOURCE_REPO
+    assert effective["source_id"] == source.id
+    assert effective["requested_ref"] == "refs/heads/candidate"
+    assert effective["requested_commit"] == CANDIDATE_COMMIT
+    assert effective["resolved_commit"] == CANDIDATE_COMMIT
+    assert effective["asset_snapshot_id"] == asset["asset_snapshot_id"]
+    assert effective["bundle_digest"] == asset["bundle_digest"]
+    assert effective["asset_paths"] == [SKILL_PATH]
+    assert effective["asset_types"] == {SKILL_PATH: "skill"}
+    # Issue #493: the template source is always the base layer and the override
+    # is an overlay; both identities are frozen for audit.
+    layers = effective["layers"]
+    assert layers["version"] == 1
+    assert layers["base"]["asset_snapshot_id"]
+    assert layers["base"]["source_id"] == source.id
+    assert layers["overlay"]["asset_snapshot_id"]
+    assert layers["overlay"]["resolved_commit"] == CANDIDATE_COMMIT
+    assert layers["overlay"]["source_id"] == source.id
+    assert layers["effective"]["asset_count"] == 1
     assert run.evolution_lineage_json == lineage
 
     status = client.get(f"/api/v1/eval-runs/{body['run_id']}/status").json()
-    assert status["asset"] == {
-        "resolved_commit": CANDIDATE_COMMIT,
-        "asset_snapshot_id": asset["asset_snapshot_id"],
-        "requested_ref": "refs/heads/candidate",
-    }
+    assert status["asset"]["resolved_commit"] == CANDIDATE_COMMIT
+    assert status["asset"]["asset_snapshot_id"] == asset["asset_snapshot_id"]
+    assert status["asset"]["requested_ref"] == "refs/heads/candidate"
+    assert status["asset"]["source_id"] == source.id
+    assert status["asset"]["repo_url"] == SOURCE_REPO
+    assert status["asset"]["layers"] == layers
     results = client.get(f"/api/v1/eval-runs/{body['run_id']}/results").json()
     assert results["asset"] == status["asset"]
     assert results["lineage"] == lineage
@@ -1634,6 +1644,56 @@ def test_launch_asset_override_pins_candidate_commit_and_echoes(
     assert replay.json()["run_id"] == body["run_id"]
     assert replay.json()["asset"] == asset
     assert _run_count(session, template["id"]) == 1
+
+
+def test_override_is_an_overlay_on_the_template_base(
+    client: TestClient,
+    session: Session,
+    monkeypatch: pytest.MonkeyPatch,
+    asset_store: StubObjectStore,
+) -> None:
+    """Issue #493: the template source is base even when only commit is pinned."""
+
+    # ``main`` resolves to BASE_COMMIT while the override pins the candidate.
+    install_fake_github(monkeypatch, ref_commit=BASE_COMMIT)
+    _ids, source, template = seed_candidate_template(client, session)
+
+    response = launch_override(
+        client,
+        template["id"],
+        key="base-plus-overlay",
+        override={"commit": CANDIDATE_COMMIT},
+    )
+    assert response.status_code == 202, response.text
+    body = response.json()
+    effective = session.get(EvalRun, body["run_id"]).asset_override_json["effective"]
+    layers = effective["layers"]
+    assert layers["base"]["resolved_commit"] == BASE_COMMIT
+    assert layers["base"]["source_id"] == source.id
+    assert layers["overlay"]["resolved_commit"] == CANDIDATE_COMMIT
+    assert layers["overlay"]["source_id"] == source.id
+    assert effective["resolved_commit"] == CANDIDATE_COMMIT
+    # The effective row is the candidate identity: run summaries, comparison
+    # and self-evolution read asset_snapshot_json, not the status echo.
+    run = session.get(EvalRun, body["run_id"])
+    assert run.asset_snapshot_json["resolved_commit"] == CANDIDATE_COMMIT
+    assert run.asset_snapshot_json["source_id"] == source.id
+    assert run.asset_snapshot_json["repo_url"] == SOURCE_REPO
+    assert (
+        run.asset_snapshot_json["asset_layers"]["base"]["resolved_commit"]
+        == BASE_COMMIT
+    )
+    assert (
+        run.asset_snapshot_json["asset_layers"]["overlay"]["resolved_commit"]
+        == CANDIDATE_COMMIT
+    )
+    assert (
+        layers["base"]["asset_snapshot_id"]
+        != layers["overlay"]["asset_snapshot_id"]
+    )
+    status = client.get(f"/api/v1/eval-runs/{body['run_id']}/status").json()
+    assert status["asset"]["layers"] == layers
+    assert status["asset"]["resolved_commit"] == CANDIDATE_COMMIT
 
 
 def test_launch_without_override_keeps_the_console_response_shape(
@@ -1661,13 +1721,22 @@ def test_launch_without_override_keeps_the_console_response_shape(
     assert run.asset_override_json == {}
     assert run.evolution_lineage_json == {}
 
-    # The read models still echo the frozen legacy asset identity.
+    # The read models still echo the frozen base-only asset identity; issue
+    # #493 adds the synthesized base layer without changing the top-level keys.
     status = client.get(f"/api/v1/eval-runs/{body['run_id']}/status").json()
-    assert status["asset"] == {
-        "resolved_commit": CANDIDATE_COMMIT,
-        "asset_snapshot_id": run.asset_snapshot_id,
-        "requested_ref": "main",
-    }
+    assert status["asset"]["resolved_commit"] == CANDIDATE_COMMIT
+    assert status["asset"]["asset_snapshot_id"] == run.asset_snapshot_id
+    assert status["asset"]["requested_ref"] == "main"
+    assert status["asset"]["source_id"] == _source.id
+    assert status["asset"]["repo_url"] == SOURCE_REPO
+    assert status["asset"]["layers"]["base"]["asset_snapshot_id"] == run.asset_snapshot_id
+    assert status["asset"]["layers"]["overlay"] is None
+    assert status["asset"]["layers"]["synthesized"] is True
+    # The runner task payload gets the same synthesized layer instead of null.
+    assert (
+        run.asset_snapshot_json["asset_layers"]["base"]["asset_snapshot_id"]
+        == run.asset_snapshot_id
+    )
 
     replay = client.post(
         f"/api/v1/eval-templates/{template['id']}/launch",
@@ -1720,8 +1789,9 @@ def test_commit_is_authoritative_even_when_ref_is_supplied(
     asset = response.json()["asset"]
     assert asset["resolved_commit"] == CANDIDATE_COMMIT
     assert asset["requested_ref"] == "main"
-    # The provider was asked to resolve the commit, never the display ref.
-    assert repo.resolved_refs == [CANDIDATE_COMMIT]
+    # The base layer resolves the template ref; the provider is asked to
+    # resolve the overlay commit directly, never the display ref.
+    assert repo.resolved_refs == [CANDIDATE_COMMIT, "main"]
     status = client.get(f"/api/v1/eval-runs/{response.json()['run_id']}/status").json()
     assert status["asset"]["resolved_commit"] == CANDIDATE_COMMIT
     assert status["asset"]["requested_ref"] == "main"

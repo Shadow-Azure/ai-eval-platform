@@ -51,10 +51,15 @@ const assetFiles = {
   "commands/ship-check.md": "# ship\n",
 };
 
-test("materializes exactly the verified snapshot and removes stale assets", async () => {
+test("materializes exactly the verified snapshot at user level and removes stale assets", async () => {
   const workspace = mkdtempSync(join(tmpdir(), "asset-bundle-"));
-  mkdirSync(join(workspace, ".claude", "skills", "stale"), { recursive: true });
-  writeFileSync(join(workspace, ".claude", "skills", "stale", "SKILL.md"), "# stale\n");
+  // Both roots can hold stale assets: the project .claude and the user-level
+  // config dir. Issue #493 keeps only the effective user-level tree.
+  mkdirSync(join(workspace, ".claude", "skills", "project-stale"), { recursive: true });
+  writeFileSync(join(workspace, ".claude", "skills", "project-stale", "SKILL.md"), "# stale\n");
+  const configRoot = join(workspace, ".runtime-home", ".claude");
+  mkdirSync(join(configRoot, "skills", "stale"), { recursive: true });
+  writeFileSync(join(configRoot, "skills", "stale", "SKILL.md"), "# stale\n");
 
   const { gzip, snapshot } = bundleFor(assetFiles, {
     modes: { "skills/brainstorming/scripts/run.sh": "100755" },
@@ -67,22 +72,49 @@ test("materializes exactly the verified snapshot and removes stale assets", asyn
     workspace,
   );
   assert.deepEqual(written, [
-    ".claude/commands/ship-check.md",
-    ".claude/skills/brainstorming/SKILL.md",
-    ".claude/skills/brainstorming/scripts/run.sh",
+    "commands/ship-check.md",
+    "skills/brainstorming/SKILL.md",
+    "skills/brainstorming/scripts/run.sh",
   ]);
   assert.equal(
-    readFileSync(join(workspace, ".claude", "skills", "brainstorming", "SKILL.md"), "utf8"),
+    readFileSync(join(configRoot, "skills", "brainstorming", "SKILL.md"), "utf8"),
     "# brainstorming\n",
   );
-  assert.equal(readFileSync(join(workspace, ".claude", "commands", "ship-check.md"), "utf8"), "# ship\n");
+  assert.equal(readFileSync(join(configRoot, "commands", "ship-check.md"), "utf8"), "# ship\n");
   assert.ok(
-    (statSync(join(workspace, ".claude", "skills", "brainstorming", "scripts", "run.sh")).mode & 0o111) !== 0,
+    (statSync(join(configRoot, "skills", "brainstorming", "scripts", "run.sh")).mode & 0o111) !== 0,
     "snapshot executable mode is preserved",
   );
   assert.throws(
-    () => readFileSync(join(workspace, ".claude", "skills", "stale", "SKILL.md")),
+    () => readFileSync(join(configRoot, "skills", "stale", "SKILL.md")),
     /ENOENT/,
+  );
+  assert.throws(
+    () => readFileSync(join(workspace, ".claude", "skills", "project-stale", "SKILL.md")),
+    /ENOENT/,
+    "the project .claude is removed so native scope precedence cannot win",
+  );
+});
+
+test("honors an explicit config directory", async () => {
+  const workspace = mkdtempSync(join(tmpdir(), "asset-bundle-"));
+  const configDir = join(workspace, "custom-home", ".claude");
+  const { gzip, snapshot } = bundleFor(assetFiles);
+  const bundlePath = join(workspace, "bundle.json.gz");
+  writeFileSync(bundlePath, gzip);
+  const written = await materializeSnapshot(
+    { ...snapshot, bundle_url: `file://${bundlePath}` },
+    workspace,
+    { configDir },
+  );
+  assert.deepEqual(written, [
+    "commands/ship-check.md",
+    "skills/brainstorming/SKILL.md",
+    "skills/brainstorming/scripts/run.sh",
+  ]);
+  assert.equal(
+    readFileSync(join(configDir, "commands", "ship-check.md"), "utf8"),
+    "# ship\n",
   );
 });
 
@@ -107,7 +139,15 @@ test("rejects a tampered bundle or mismatched tree digest", () => {
 
 test("missing snapshot means no injection; missing URL is an explicit failure", async () => {
   const workspace = mkdtempSync(join(tmpdir(), "asset-bundle-"));
+  // A repository-provided project .claude must not survive even when the run
+  // has no asset source (issue #493).
+  mkdirSync(join(workspace, ".claude", "skills", "repo-stale"), { recursive: true });
+  writeFileSync(join(workspace, ".claude", "skills", "repo-stale", "SKILL.md"), "# stale\n");
   assert.deepEqual(await materializeSnapshot({}, workspace), []);
+  assert.throws(
+    () => readFileSync(join(workspace, ".claude", "skills", "repo-stale", "SKILL.md")),
+    /ENOENT/,
+  );
   await assert.rejects(
     () =>
       materializeSnapshot(

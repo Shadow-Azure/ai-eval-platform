@@ -7,11 +7,11 @@
  * hard case failure (`asset_invalid`), not a silent fallback to built-ins.
  */
 import { createHash } from "node:crypto";
-import { chmodSync, mkdirSync, readFileSync, rmSync } from "node:fs";
+import { chmodSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { gunzipSync } from "node:zlib";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 
-import { materializeAssets, RuntimeError } from "./runtime-claude-code.mjs";
+import { RuntimeError, validateAssets } from "./runtime-claude-code.mjs";
 
 const BUNDLE_SCHEMA = "1.0";
 
@@ -107,11 +107,31 @@ export function parseAssetBundle(bytes, assetSnapshot) {
 }
 
 /**
- * Replace the workspace `.claude` asset roots with exactly the snapshot files.
- * Returns the written paths. A snapshot without assets means "no injection";
+ * Resolve the user-level Claude Code config directory (issue #493).
+ *
+ * The platform writes one effective asset tree under ``CLAUDE_CONFIG_DIR``
+ * instead of the workspace ``.claude`` so Claude Code's native scope
+ * precedence (enterprise > personal > project for skills, the reverse for
+ * subagents) never decides a base/overlay conflict.
+ */
+export function assetConfigDir(workspace, options = {}) {
+  return options.configDir
+    ? resolve(options.configDir)
+    : resolve(workspace, ".runtime-home", ".claude");
+}
+
+/**
+ * Replace the user-level asset tree with exactly the effective snapshot files
+ * and remove the workspace project ``.claude``. Returns the written paths
+ * relative to the config root. A snapshot without assets means "no injection";
  * declared assets missing snapshot_id/bundle metadata fail explicitly.
  */
 export async function materializeSnapshot(assetSnapshot, workspace, options = {}) {
+  // Issue #493: the project scope is never authoritative, even when this
+  // template/run has no asset source. Remove a repository-provided
+  // ``.claude`` before the early return so its skills/commands/agents (and
+  // settings hooks) cannot leak into the agent session.
+  rmSync(resolve(workspace, ".claude"), { recursive: true, force: true });
   const assetCount = Number(assetSnapshot?.asset_count || 0);
   if (!assetSnapshot || assetCount === 0) {
     return [];
@@ -123,14 +143,30 @@ export async function materializeSnapshot(assetSnapshot, workspace, options = {}
   }
   const bytes = await downloadAssetBundle(assetSnapshot, options);
   const { files, modes } = parseAssetBundleDetailed(bytes, assetSnapshot);
-  const root = resolve(workspace, ".claude");
-  // Remove the repository's own .claude so only the frozen snapshot is loaded.
-  // Dispatch workloads must not inherit host or repository asset definitions.
+  const issues = validateAssets(files);
+  if (issues.length > 0) {
+    throw new RuntimeError(
+      `资产校验失败：${issues.map((issue) => issue.message).join("; ")}`,
+      { code: "asset_invalid" },
+    );
+  }
+  const root = assetConfigDir(workspace, options);
+  // The project scope was already removed above. Replace the user-level tree
+  // so only the frozen effective assets are loaded; no host/repository
+  // definition and no stale skill directory may survive.
   rmSync(root, { recursive: true, force: true });
   mkdirSync(root, { recursive: true });
-  const written = materializeAssets(files, workspace);
-  for (const path of Object.keys(files)) {
-    chmodSync(join(root, ...path.split("/")), modes[path] === "100755" ? 0o755 : 0o644);
+  const written = [];
+  for (const [path, content] of Object.entries(files)) {
+    const parts = safeRelative(path);
+    if (!parts) {
+      throw new RuntimeError("资产包路径越界", { code: "asset_path_invalid" });
+    }
+    const destination = join(root, ...parts);
+    mkdirSync(dirname(destination), { recursive: true });
+    writeFileSync(destination, Buffer.isBuffer(content) ? content : String(content));
+    chmodSync(destination, modes[path] === "100755" ? 0o755 : 0o644);
+    written.push(parts.join("/"));
   }
-  return written;
+  return written.sort();
 }

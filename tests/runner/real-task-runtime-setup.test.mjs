@@ -41,7 +41,7 @@ const INIT_COMMAND = '"$HOME/node_modules/.bin/openspec-cli" init --yes';
 const LEGACY_INSTALL = 'npm install --prefix "$HOME" @example/legacy-cli';
 const LEGACY_INIT = '"$HOME/node_modules/.bin/legacy-cli" init';
 const SETUP_IDENTITY = "-u eval -e HOME=/home/eval -w /testbed";
-const CHOWN_COMMAND = "chown -R eval:eval /testbed/.claude";
+const CHOWN_COMMAND = "chown -R eval:eval /testbed/.runtime-home/.claude";
 
 const cases = [{ case_run_id: CASE_RUN_ID, case_key: "case-real", dataset_case_id: "case-real" }];
 
@@ -178,16 +178,31 @@ if [ -n "\${FAKE_FAIL_COMMAND:-}" ]; then
       ;;
   esac
 fi
+# Issue #493: source mode moves the generated project tree into the user-level
+# config dir. Simulate the container-side move on the bind-mounted workspace.
+case "$*" in
+  *"mv /testbed/.claude /testbed/.runtime-home/.claude"*)
+    host="$(cat "$dir/host")"
+    if [ ! -d "$host/.claude" ]; then
+      printf 'missing generated .claude tree\n' >&2
+      exit 42
+    fi
+    rm -rf "$host/.runtime-home/.claude"
+    mkdir -p "$host/.runtime-home"
+    mv "$host/.claude" "$host/.runtime-home/.claude"
+    ;;
+esac
 case "$*" in
   *"claude-code-smoke.mjs"*)
     host="$(cat "$dir/host")"
+    config="$host/.runtime-home/.claude"
     printf 'agent-sees:%s|setup-only:%s\\n' \\
-      "$(cat "$host/.claude/commands/openspec-propose.md" 2>/dev/null || echo MISSING)" \\
-      "$([ -f "$host/.claude/commands/setup-only.md" ] && echo PRESENT || echo MISSING)" \\
+      "$(cat "$config/commands/openspec-propose.md" 2>/dev/null || echo MISSING)" \\
+      "$([ -f "$config/commands/setup-only.md" ] && echo PRESENT || echo MISSING)" \\
       >> "\${FAKE_DOCKER_LOG}"
     printf 'agent-source:static:%s|generated:%s\\n' \\
-      "$([ -f "$host/.claude/skills/static-skill/SKILL.md" ] && echo PRESENT || echo MISSING)" \\
-      "$([ -f "$host/.claude/commands/opsx/propose.md" ] && echo PRESENT || echo MISSING)" \\
+      "$([ -f "$config/skills/static-skill/SKILL.md" ] && echo PRESENT || echo MISSING)" \\
+      "$([ -f "$config/commands/opsx/propose.md" ] && echo PRESENT || echo MISSING)" \\
       >> "\${FAKE_DOCKER_LOG}"
     exit 0
     ;;

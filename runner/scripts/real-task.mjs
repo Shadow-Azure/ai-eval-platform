@@ -676,6 +676,9 @@ async function realCase(
     // chmod. Creating trace afterwards made its mode depend on the runner
     // process umask (0022 -> 0755) and owner, so a non-root eval user could
     // not write the agent trace/diagnostics.
+    // Issue #493: the config dir is host-side materialized; never follow a
+    // repository-provided symlink out of the workspace.
+    rmSync(join(workdir, ".runtime-home"), { recursive: true, force: true });
     mkdirSync(join(workdir, ".runtime-home"), { recursive: true, mode: 0o777 });
     mkdirSync(join(workdir, "trace"), { recursive: true, mode: 0o777 });
     await runCommand("chmod", ["-R", "a+rwX", workdir], { timeout: 120_000 });
@@ -1058,6 +1061,38 @@ async function realCase(
           allowFailure: true,
           timeout: 60_000,
         });
+        // Issue #493: Claude Code loads assets from its user-level config dir.
+        // Move the generated tree there and remove the project scope so the
+        // native skill/subagent precedence never decides what is loaded.
+        const generatedTree = dockerRun(
+          ["exec", agentName, "sh", "-c", "test -d /testbed/.claude"],
+          { allowFailure: true, timeout: 60_000 },
+        );
+        if (generatedTree.status !== 0) {
+          return failCase(
+            "asset_source_init_incomplete",
+            "init 未生成 /testbed/.claude 资产目录，无法迁移到用户级配置目录",
+            { phase: "init" },
+          );
+        }
+        try {
+          dockerRun(
+            [
+              "exec", agentName, "sh", "-c",
+              "rm -rf /testbed/.runtime-home/.claude && " +
+                "mkdir -p /testbed/.runtime-home && " +
+                "mv /testbed/.claude /testbed/.runtime-home/.claude && " +
+                "chown -R eval:eval /testbed/.runtime-home/.claude",
+            ],
+            { timeout: 60_000 },
+          );
+        } catch {
+          return failCase(
+            "asset_source_init_failed",
+            "生成资产迁移到用户级配置目录失败",
+            { phase: "init" },
+          );
+        }
         // The trace records the pinned version and bounded build/init output
         // (never a credential): a failed run is diagnosable from the UI.
         writeDiagnostic(
@@ -1076,9 +1111,11 @@ async function realCase(
             install_log_tail: installLog.slice(-8000),
             init_log_tail: initLog.slice(-8000),
             static_files: staticFiles,
+            asset_layers: task.asset_snapshot?.asset_layers ?? null,
             assets: (task.asset_snapshot?.assets ?? []).map((asset) => ({
               asset_type: asset.asset_type,
               path: asset.path,
+              layer: asset.metadata?.layer ?? null,
               generated: Boolean(asset.metadata?.generated),
             })),
           })}\n`,
@@ -1177,7 +1214,11 @@ async function realCase(
         // explicitly; it never silently falls back to repository/host assets.
         let assetsWritten = [];
         try {
-          assetsWritten = await materializeSnapshot(task.asset_snapshot, workdir);
+          // Issue #493: materialize the effective merged bundle under the
+          // user-level config dir (the same tree Claude Code reads).
+          assetsWritten = await materializeSnapshot(task.asset_snapshot, workdir, {
+            configDir: join(workdir, ".runtime-home", ".claude"),
+          });
         } catch (error) {
           const message = `资产快照加载失败：${error.message}`;
           console.error(message);
@@ -1208,15 +1249,19 @@ async function realCase(
           // The host-side materializer writes as the runner user, after the
           // adapter install chowned the workspace to `eval`; hand the frozen
           // tree back so the non-root agent can traverse/load it.
-          dockerRun(["exec", agentName, "chown", "-R", "eval:eval", "/testbed/.claude"], {
-            allowFailure: true,
-            timeout: 60_000,
-          });
+          dockerRun(
+            ["exec", agentName, "chown", "-R", "eval:eval", "/testbed/.runtime-home/.claude"],
+            {
+              allowFailure: true,
+              timeout: 60_000,
+            },
+          );
           console.error(
             JSON.stringify({
               status: "assets_materialized",
               snapshot_id: task.asset_snapshot?.snapshot_id,
               files: assetsWritten.length,
+              asset_layers: task.asset_snapshot?.asset_layers ?? null,
             }),
           );
         }
