@@ -67,7 +67,15 @@ ASSET_OVERRIDE_PATH_LIMIT = 500
 ASSET_OVERRIDE_MAX_URL_LENGTH = 500
 ASSET_OVERRIDE_MAX_REF_LENGTH = 200
 PASSTHROUGH_ASSET_CODES = frozenset(
-    {"asset_path_not_found", "asset_selection_empty", "asset_type_invalid"}
+    {
+        "asset_path_not_found",
+        "asset_selection_empty",
+        "asset_type_invalid",
+        # Issue #493: a layer merge conflict is an input error, not a reference
+        # resolution failure, so the caller sees the stable merge code.
+        "asset_layer_merge_conflict",
+        "asset_layer_invalid",
+    }
 )
 # Issue #488: resolve-time source validation failures carry a phase and a
 # bounded upstream log. They are launch errors, not preparation input errors,
@@ -1263,11 +1271,13 @@ def launch_asset_identity(effective: dict | None) -> dict | None:
         return None
     return {
         "repo_url": effective.get("repo_url"),
+        "source_id": effective.get("source_id"),
         "requested_ref": effective.get("requested_ref"),
         "requested_commit": effective.get("requested_commit"),
         "resolved_commit": effective.get("resolved_commit"),
         "asset_snapshot_id": effective.get("asset_snapshot_id"),
         "bundle_digest": effective.get("bundle_digest"),
+        "layers": effective.get("layers"),
     }
 
 
@@ -1288,11 +1298,18 @@ def run_asset_identity(session: Session, run: EvalRun) -> dict | None:
         return None
     effective = (run.asset_override_json or {}).get("effective") or {}
     return {
-        "resolved_commit": snapshot.resolved_commit,
+        # The override identity is the candidate commit; the merged snapshot's
+        # own commit is the base layer. Fall back to the snapshot for baselines
+        # and legacy snapshots without a stored effective identity.
+        "resolved_commit": effective.get("resolved_commit")
+        or snapshot.resolved_commit,
         "asset_snapshot_id": snapshot.id,
-        # A stored override echo wins: ``commit`` only launches report the
-        # commit here, while the snapshot itself recorded the resolution ref.
         "requested_ref": effective.get("requested_ref") or snapshot.requested_ref,
+        "source_id": effective.get("source_id") or snapshot.source_id,
+        "repo_url": effective.get("repo_url")
+        or (snapshot.manifest_json or {}).get("repo_url"),
+        "layers": effective.get("layers")
+        or asset_service.snapshot_asset_layers(snapshot),
     }
 
 
@@ -1304,13 +1321,13 @@ def _resolve_override_assets(
     created_by: str,
     settings: Settings,
 ) -> tuple[str, dict, dict]:
-    """Resolve an explicit ``asset_override`` into a frozen snapshot.
+    """Resolve an explicit ``asset_override`` as an overlay layer.
 
-    Returns ``(snapshot_id, launch_asset, effective)``. ``commit`` is the
-    authoritative identity: it is resolved as-is and the resulting commit is
-    asserted before any preparation exists, so a drifting ref or a replaced
-    object can never be silently evaluated (``candidate_commit_mismatch``).
-    ``ref`` only shapes the audit echo.
+    Returns ``(effective_snapshot_id, launch_asset, effective)``. The template
+    source is always resolved as the base layer; the override pins the overlay
+    source/commit. ``commit`` remains the authoritative overlay identity and is
+    asserted before any preparation exists. A repeated launch with the same
+    base and overlay reuses one effective snapshot.
     """
 
     source = _override_source(session, template, override)
@@ -1349,7 +1366,7 @@ def _resolve_override_assets(
     if types is None:
         types = dict(template.asset_types_json or {})
     try:
-        snapshot, _assets, _snapshot_created = asset_service.resolve_assets(
+        overlay_snapshot, _assets, _snapshot_created = asset_service.resolve_assets(
             session,
             source_id=source.id,
             requested_ref=resolution_ref,
@@ -1361,12 +1378,17 @@ def _resolve_override_assets(
         )
     except asset_service.AgentAssetError as error:
         if error.code in SOURCE_ASSET_ERROR_CODES:
+            error.details = {**(error.details or {}), "asset_layer": "overlay"}
             raise _source_asset_launch_error(error) from error
         if error.code in PASSTHROUGH_ASSET_CODES:
             raise TemplateInvalid(
                 str(error),
                 field=ASSET_OVERRIDE_FIELD,
-                details=dict(error.details or {}),
+                details={
+                    **(error.details or {}),
+                    "field": ASSET_OVERRIDE_FIELD,
+                    "asset_layer": "overlay",
+                },
                 code=error.code,
             ) from error
         if error.code in UNRESOLVED_REFERENCE_CODES:
@@ -1380,6 +1402,7 @@ def _resolve_override_assets(
                     "field": ASSET_OVERRIDE_FIELD,
                     "requested_ref": resolution_ref,
                     "asset_code": error.code,
+                    "asset_layer": "overlay",
                 },
             ) from error
         raise TemplateInvalid(
@@ -1395,6 +1418,7 @@ def _resolve_override_assets(
                 "field": ASSET_OVERRIDE_FIELD,
                 "requested_ref": resolution_ref,
                 "git_code": error.code,
+                "asset_layer": "overlay",
             },
         ) from error
     except TemplateError:
@@ -1405,24 +1429,70 @@ def _resolve_override_assets(
             field=ASSET_OVERRIDE_FIELD,
             code="template_reference_invalid",
         ) from error
-    if commit and snapshot.resolved_commit != commit:
+    if commit and overlay_snapshot.resolved_commit != commit:
         raise CandidateCommitMismatch(
-            f"候选 commit 解析不一致：请求 {commit}，解析 {snapshot.resolved_commit}",
+            f"候选 commit 解析不一致：请求 {commit}，解析 {overlay_snapshot.resolved_commit}",
             field=ASSET_OVERRIDE_FIELD,
-            details={"requested": commit, "resolved": snapshot.resolved_commit},
+            details={"requested": commit, "resolved": overlay_snapshot.resolved_commit},
         )
+
+    # Issue #493: the template source is the base layer even when the override
+    # pins a different repository. A template without a source means the
+    # overlay is the only layer.
+    base_snapshot = None
+    if template.asset_source_id:
+        base_snapshot_id = _resolve_template_assets(
+            session, template, created_by=created_by, settings=settings
+        )
+        base_snapshot = asset_service.get_snapshot(session, base_snapshot_id)
+    try:
+        effective_snapshot, _effective_assets, _effective_created = (
+            asset_service.merge_asset_layers(
+                session,
+                base_snapshot_id=base_snapshot.id if base_snapshot is not None else None,
+                overlay_snapshot_id=overlay_snapshot.id,
+                runtime_key=template.runtime_key,
+                created_by=created_by,
+                settings=settings,
+            )
+        )
+    except asset_service.AgentAssetError as error:
+        if error.code in SOURCE_ASSET_ERROR_CODES:
+            error.details = {**(error.details or {}), "asset_layer": "effective"}
+            raise _source_asset_launch_error(error) from error
+        details = {
+            **(error.details or {}),
+            "field": ASSET_OVERRIDE_FIELD,
+            "asset_layer": "effective",
+        }
+        if error.status >= 500:
+            raise TemplateLaunchError(
+                str(error),
+                field=ASSET_OVERRIDE_FIELD,
+                status=error.status,
+                code=error.code,
+                details=details,
+            ) from error
+        raise TemplateInvalid(
+            str(error),
+            field=ASSET_OVERRIDE_FIELD,
+            details=details,
+            code=error.code,
+        ) from error
+
     effective = {
         "repo_url": source.repo_url,
         "source_id": source.id,
         "requested_ref": requested_ref,
         "requested_commit": commit,
-        "resolved_commit": snapshot.resolved_commit,
-        "asset_snapshot_id": snapshot.id,
-        "bundle_digest": snapshot.bundle_digest,
+        "resolved_commit": overlay_snapshot.resolved_commit,
+        "asset_snapshot_id": effective_snapshot.id,
+        "bundle_digest": effective_snapshot.bundle_digest,
         "asset_paths": list(paths),
         "asset_types": dict(types),
+        "layers": (effective_snapshot.manifest_json or {}).get("asset_layers"),
     }
-    return snapshot.id, launch_asset_identity(effective), effective
+    return effective_snapshot.id, launch_asset_identity(effective), effective
 
 
 def _override_warnings(template: EvalTemplate) -> list[str]:
