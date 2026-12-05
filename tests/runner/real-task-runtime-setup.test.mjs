@@ -183,9 +183,13 @@ fi
 case "$*" in
   *"mv /testbed/.claude /testbed/.runtime-home/.claude"*)
     host="$(cat "$dir/host")"
+    if [ ! -d "$host/.claude" ]; then
+      printf 'missing generated .claude tree\n' >&2
+      exit 42
+    fi
     rm -rf "$host/.runtime-home/.claude"
     mkdir -p "$host/.runtime-home"
-    if [ -d "$host/.claude" ]; then mv "$host/.claude" "$host/.runtime-home/.claude"; fi
+    mv "$host/.claude" "$host/.runtime-home/.claude"
     ;;
 esac
 case "$*" in

@@ -1673,6 +1673,20 @@ def test_override_is_an_overlay_on_the_template_base(
     assert layers["overlay"]["resolved_commit"] == CANDIDATE_COMMIT
     assert layers["overlay"]["source_id"] == source.id
     assert effective["resolved_commit"] == CANDIDATE_COMMIT
+    # The effective row is the candidate identity: run summaries, comparison
+    # and self-evolution read asset_snapshot_json, not the status echo.
+    run = session.get(EvalRun, body["run_id"])
+    assert run.asset_snapshot_json["resolved_commit"] == CANDIDATE_COMMIT
+    assert run.asset_snapshot_json["source_id"] == source.id
+    assert run.asset_snapshot_json["repo_url"] == SOURCE_REPO
+    assert (
+        run.asset_snapshot_json["asset_layers"]["base"]["resolved_commit"]
+        == BASE_COMMIT
+    )
+    assert (
+        run.asset_snapshot_json["asset_layers"]["overlay"]["resolved_commit"]
+        == CANDIDATE_COMMIT
+    )
     assert (
         layers["base"]["asset_snapshot_id"]
         != layers["overlay"]["asset_snapshot_id"]
@@ -1718,6 +1732,11 @@ def test_launch_without_override_keeps_the_console_response_shape(
     assert status["asset"]["layers"]["base"]["asset_snapshot_id"] == run.asset_snapshot_id
     assert status["asset"]["layers"]["overlay"] is None
     assert status["asset"]["layers"]["synthesized"] is True
+    # The runner task payload gets the same synthesized layer instead of null.
+    assert (
+        run.asset_snapshot_json["asset_layers"]["base"]["asset_snapshot_id"]
+        == run.asset_snapshot_id
+    )
 
     replay = client.post(
         f"/api/v1/eval-templates/{template['id']}/launch",

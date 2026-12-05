@@ -1441,9 +1441,15 @@ def _resolve_override_assets(
     # overlay is the only layer.
     base_snapshot = None
     if template.asset_source_id:
-        base_snapshot_id = _resolve_template_assets(
-            session, template, created_by=created_by, settings=settings
-        )
+        try:
+            base_snapshot_id = _resolve_template_assets(
+                session, template, created_by=created_by, settings=settings
+            )
+        except TemplateError as error:
+            details = getattr(error, "details", None)
+            if isinstance(details, dict):
+                error.details = {**details, "asset_layer": "base"}
+            raise
         base_snapshot = asset_service.get_snapshot(session, base_snapshot_id)
     try:
         effective_snapshot, _effective_assets, _effective_created = (
@@ -1458,13 +1464,14 @@ def _resolve_override_assets(
         )
     except asset_service.AgentAssetError as error:
         if error.code in SOURCE_ASSET_ERROR_CODES:
-            error.details = {**(error.details or {}), "asset_layer": "effective"}
+            error.details = {**(error.details or {})}
+            error.details.setdefault("asset_layer", "effective")
             raise _source_asset_launch_error(error) from error
         details = {
             **(error.details or {}),
             "field": ASSET_OVERRIDE_FIELD,
-            "asset_layer": "effective",
         }
+        details.setdefault("asset_layer", "effective")
         if error.status >= 500:
             raise TemplateLaunchError(
                 str(error),

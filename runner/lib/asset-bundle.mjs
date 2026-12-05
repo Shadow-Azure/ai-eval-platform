@@ -127,6 +127,11 @@ export function assetConfigDir(workspace, options = {}) {
  * declared assets missing snapshot_id/bundle metadata fail explicitly.
  */
 export async function materializeSnapshot(assetSnapshot, workspace, options = {}) {
+  // Issue #493: the project scope is never authoritative, even when this
+  // template/run has no asset source. Remove a repository-provided
+  // ``.claude`` before the early return so its skills/commands/agents (and
+  // settings hooks) cannot leak into the agent session.
+  rmSync(resolve(workspace, ".claude"), { recursive: true, force: true });
   const assetCount = Number(assetSnapshot?.asset_count || 0);
   if (!assetSnapshot || assetCount === 0) {
     return [];
@@ -146,16 +151,17 @@ export async function materializeSnapshot(assetSnapshot, workspace, options = {}
     );
   }
   const root = assetConfigDir(workspace, options);
-  // Remove the repository's own .claude so only the frozen effective tree is
-  // loaded. Dispatch workloads must not inherit host/repository definitions,
-  // and the native project scope must not override the user-level tree.
-  rmSync(resolve(workspace, ".claude"), { recursive: true, force: true });
+  // The project scope was already removed above. Replace the user-level tree
+  // so only the frozen effective assets are loaded; no host/repository
+  // definition and no stale skill directory may survive.
   rmSync(root, { recursive: true, force: true });
   mkdirSync(root, { recursive: true });
   const written = [];
   for (const [path, content] of Object.entries(files)) {
     const parts = safeRelative(path);
-    if (!parts) continue;
+    if (!parts) {
+      throw new RuntimeError("资产包路径越界", { code: "asset_path_invalid" });
+    }
     const destination = join(root, ...parts);
     mkdirSync(dirname(destination), { recursive: true });
     writeFileSync(destination, Buffer.isBuffer(content) ? content : String(content));

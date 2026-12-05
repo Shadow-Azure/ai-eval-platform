@@ -676,6 +676,9 @@ async function realCase(
     // chmod. Creating trace afterwards made its mode depend on the runner
     // process umask (0022 -> 0755) and owner, so a non-root eval user could
     // not write the agent trace/diagnostics.
+    // Issue #493: the config dir is host-side materialized; never follow a
+    // repository-provided symlink out of the workspace.
+    rmSync(join(workdir, ".runtime-home"), { recursive: true, force: true });
     mkdirSync(join(workdir, ".runtime-home"), { recursive: true, mode: 0o777 });
     mkdirSync(join(workdir, "trace"), { recursive: true, mode: 0o777 });
     await runCommand("chmod", ["-R", "a+rwX", workdir], { timeout: 120_000 });
@@ -1061,16 +1064,35 @@ async function realCase(
         // Issue #493: Claude Code loads assets from its user-level config dir.
         // Move the generated tree there and remove the project scope so the
         // native skill/subagent precedence never decides what is loaded.
-        dockerRun(
-          [
-            "exec", agentName, "sh", "-c",
-            "rm -rf /testbed/.runtime-home/.claude && " +
-              "mkdir -p /testbed/.runtime-home && " +
-              "mv /testbed/.claude /testbed/.runtime-home/.claude && " +
-              "chown -R eval:eval /testbed/.runtime-home/.claude",
-          ],
-          { timeout: 60_000 },
+        const generatedTree = dockerRun(
+          ["exec", agentName, "sh", "-c", "test -d /testbed/.claude"],
+          { allowFailure: true, timeout: 60_000 },
         );
+        if (generatedTree.status !== 0) {
+          return failCase(
+            "asset_source_init_incomplete",
+            "init 未生成 /testbed/.claude 资产目录，无法迁移到用户级配置目录",
+            { phase: "init" },
+          );
+        }
+        try {
+          dockerRun(
+            [
+              "exec", agentName, "sh", "-c",
+              "rm -rf /testbed/.runtime-home/.claude && " +
+                "mkdir -p /testbed/.runtime-home && " +
+                "mv /testbed/.claude /testbed/.runtime-home/.claude && " +
+                "chown -R eval:eval /testbed/.runtime-home/.claude",
+            ],
+            { timeout: 60_000 },
+          );
+        } catch {
+          return failCase(
+            "asset_source_init_failed",
+            "生成资产迁移到用户级配置目录失败",
+            { phase: "init" },
+          );
+        }
         // The trace records the pinned version and bounded build/init output
         // (never a credential): a failed run is diagnosable from the UI.
         writeDiagnostic(

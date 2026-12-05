@@ -1965,8 +1965,18 @@ def test_source_validation_cache_is_shared_across_asset_paths(
     # A different selection over the same source + commit + commands must not
     # rebuild the source; it only freezes a new selection from the cached
     # validation result.
-    second = resolve(client, source["id"], [".claude/commands/opsx/apply.md"])
+    second = resolve(
+        client,
+        source["id"],
+        [".claude/commands/opsx/apply.md"],
+        requested_ref="release-copy",
+    )
     assert second["created"] is True
     assert second["snapshot"]["id"] != first["snapshot"]["id"]
     assert [call["command"] for call in calls] == [INSTALL_COMMAND, INIT_COMMAND]
     assert second["snapshot"]["manifest"]["source_validation"]["status"] == "passed"
+    # A cache hit must not freeze the display ref from the first launch.
+    assert (
+        second["snapshot"]["manifest"]["load_test"]["requested_ref"]
+        == "release-copy"
+    )

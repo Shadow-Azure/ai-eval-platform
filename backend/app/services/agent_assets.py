@@ -108,6 +108,7 @@ _SOURCE_VALIDATION_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 _SOURCE_VALIDATION_LOCKS: dict[str, threading.Lock] = {}
 _SOURCE_VALIDATION_CACHE_LOCK = threading.Lock()
 _SOURCE_VALIDATION_CACHE_TTL_SECONDS = 1800
+_SOURCE_VALIDATION_CACHE_MAX_ENTRIES = 16
 
 
 
@@ -2410,10 +2411,14 @@ def _manifest_asset_payloads(
 
 
 def _snapshot_bundle_files(
-    snapshot: AgentAssetSnapshot, store: ObjectStore
+    snapshot: AgentAssetSnapshot,
+    store: ObjectStore,
+    *,
+    layer: str,
 ) -> tuple[dict[str, bytes], dict[str, str]]:
     """Load one immutable snapshot bundle for control-plane layer merging."""
 
+    layer_details = {"asset_layer": layer, "asset_snapshot_id": snapshot.id}
     try:
         raw = store.get_bytes(snapshot.bundle_key)
     except ObjectStoreError as error:
@@ -2422,12 +2427,14 @@ def _snapshot_bundle_files(
             f"资产包读取失败：{error}",
             status=503,
             field="asset_snapshot",
+            details=layer_details,
         ) from error
     if _digest(raw) != snapshot.bundle_digest:
         raise AgentAssetError(
             "asset_bundle_invalid",
             "资产包 digest 不匹配",
             field="asset_snapshot",
+            details=layer_details,
         )
     try:
         document = json.loads(gzip.decompress(raw).decode("utf-8"))
@@ -2436,6 +2443,7 @@ def _snapshot_bundle_files(
             "asset_bundle_invalid",
             "资产包不是有效的 gzip JSON",
             field="asset_snapshot",
+            details=layer_details,
         ) from error
     files: dict[str, bytes] = {}
     modes: dict[str, str] = {}
@@ -2611,16 +2619,40 @@ def _layer_request_digest(
     return _digest(payload)
 
 
+def _layer_prerequisites_digest(snapshot: AgentAssetSnapshot) -> dict[str, Any]:
+    prerequisites = (snapshot.manifest_json or {}).get("runtime_prerequisites") or {}
+    return {
+        key: prerequisites.get(key)
+        for key in ("install_command", "init_command", "runtime")
+    }
+
+
 def _layer_selection_digest(
     base: AgentAssetSnapshot | None,
     overlay: AgentAssetSnapshot,
     runtime_key: str,
 ) -> str:
+    # The source ids and runtime prerequisites are part of the identity: two
+    # registered sources may serve the same repository/commit with different
+    # credentials or install/init commands, and their effective snapshots must
+    # not collide on the (tenant, source, selection_digest) unique key.
     document = {
         "layer_merge_version": LAYER_MERGE_VERSION,
         "runtime": runtime_key,
-        "base": base.selection_digest if base is not None else None,
-        "overlay": overlay.selection_digest,
+        "base": (
+            {
+                "selection_digest": base.selection_digest,
+                "source_id": base.source_id,
+                "prerequisites": _layer_prerequisites_digest(base),
+            }
+            if base is not None
+            else None
+        ),
+        "overlay": {
+            "selection_digest": overlay.selection_digest,
+            "source_id": overlay.source_id,
+            "prerequisites": _layer_prerequisites_digest(overlay),
+        },
     }
     payload = json.dumps(
         document, ensure_ascii=False, separators=(",", ":"), sort_keys=True
@@ -2648,22 +2680,24 @@ def _layer_snapshot_matches(
 def _layer_runtime_prerequisites(
     base: AgentAssetSnapshot | None, overlay: AgentAssetSnapshot
 ) -> dict[str, str]:
-    """The effective runtime setup.
+    """The effective runtime setup, merged per key with overlay precedence.
 
-    The overlay owns the setup when it declares one; otherwise the base layer
-    supplies the CLI install the merged assets were generated with. The merged
-    bundle is materialized as frozen files, so ``init`` is informational only.
+    The merged bundle is materialized as frozen files, so ``init`` is
+    informational only; keeping the base install when the overlay declares no
+    install preserves the CLI the base generated assets were produced with.
     """
 
-    overlay_prerequisites = dict(
-        (overlay.manifest_json or {}).get("runtime_prerequisites") or {}
-    )
-    if any(
-        overlay_prerequisites.get(key)
-        for key in ("install_command", "init_command", "runtime")
-    ):
-        return overlay_prerequisites
-    return dict((base.manifest_json or {}).get("runtime_prerequisites") or {}) if base else {}
+    prerequisites: dict[str, str] = {}
+    for snapshot in (base, overlay):
+        if snapshot is None:
+            continue
+        layer_prerequisites = (snapshot.manifest_json or {}).get(
+            "runtime_prerequisites"
+        ) or {}
+        for key in ("install_command", "init_command", "runtime"):
+            if layer_prerequisites.get(key):
+                prerequisites[key] = layer_prerequisites[key]
+    return prerequisites
 
 
 def _layer_runtime_artifacts(
@@ -2672,7 +2706,15 @@ def _layer_runtime_artifacts(
     entries: list[dict[str, Any]] = []
     seen: set[str] = set()
     error: str | None = None
-    for snapshot in (overlay, base):
+    overlay_install = bool(
+        ((overlay.manifest_json or {}).get("runtime_prerequisites") or {}).get(
+            "install_command"
+        )
+    )
+    # The layer whose install command wins must supply the matching artifact
+    # when both declare the same filename.
+    ordered = (overlay, base) if overlay_install else (base, overlay)
+    for snapshot in ordered:
         if snapshot is None:
             continue
         manifest = snapshot.manifest_json or {}
@@ -2726,7 +2768,11 @@ def merge_asset_layers(
                 field="runtime_key",
             )
 
-    primary = base or overlay
+    # The effective snapshot is the candidate identity: the overlay source and
+    # commit are what the caller requested. The base source/commit live in
+    # ``asset_layers.base`` so run summaries, comparison and self-evolution see
+    # the candidate commit, not the base commit.
+    primary = overlay
     request_digest = _layer_request_digest(base, overlay, runtime_key)
     selection_digest = _layer_selection_digest(base, overlay, runtime_key)
     # Request digest is computed before any bundle read, but the base/overlay
@@ -2753,9 +2799,13 @@ def merge_asset_layers(
     base_rows = snapshot_assets(session, base.id) if base is not None else []
     overlay_rows = snapshot_assets(session, overlay.id)
     base_files, base_modes = (
-        _snapshot_bundle_files(base, store) if base is not None else ({}, {})
+        _snapshot_bundle_files(base, store, layer="base")
+        if base is not None
+        else ({}, {})
     )
-    overlay_files, overlay_modes = _snapshot_bundle_files(overlay, store)
+    overlay_files, overlay_modes = _snapshot_bundle_files(
+        overlay, store, layer="overlay"
+    )
     base_map = (
         _layer_asset_map("base", base, base_files, base_rows)
         if base is not None
@@ -2961,7 +3011,7 @@ def merge_asset_layers(
         # not rebuild a layer from source: only the merged tree is authoritative
         # and it already contains each layer's validated generated assets.
         "source_mode": False,
-        "repo_url": base_manifest.get("repo_url") or overlay_manifest.get("repo_url"),
+        "repo_url": overlay_manifest.get("repo_url") or base_manifest.get("repo_url"),
         "asset_layers": layers_doc,
     }
     snapshot = AgentAssetSnapshot(
@@ -3025,7 +3075,7 @@ def merge_asset_layers(
                 AgentAssetSnapshot.selection_digest == selection_digest,
             )
         )
-        if winner is None:
+        if winner is None or not _layer_snapshot_matches(winner, base, overlay):
             raise
         return winner, snapshot_assets(session, winner.id), False
     session.refresh(snapshot)
@@ -3065,8 +3115,19 @@ def _cached_source_validation(key: str) -> dict[str, Any] | None:
 
 def _store_source_validation(key: str, result: dict[str, Any]) -> None:
     with _SOURCE_VALIDATION_CACHE_LOCK:
+        now = time.monotonic()
+        for candidate, (expires_at, _result) in list(
+            _SOURCE_VALIDATION_CACHE.items()
+        ):
+            if expires_at <= now:
+                _SOURCE_VALIDATION_CACHE.pop(candidate, None)
+        while len(_SOURCE_VALIDATION_CACHE) >= _SOURCE_VALIDATION_CACHE_MAX_ENTRIES:
+            oldest = next(iter(_SOURCE_VALIDATION_CACHE), None)
+            if oldest is None:
+                break
+            _SOURCE_VALIDATION_CACHE.pop(oldest, None)
         _SOURCE_VALIDATION_CACHE[key] = (
-            time.monotonic() + _SOURCE_VALIDATION_CACHE_TTL_SECONDS,
+            now + _SOURCE_VALIDATION_CACHE_TTL_SECONDS,
             copy.deepcopy(result),
         )
 
@@ -3192,6 +3253,14 @@ def resolve_assets(
                     )
                     if validation_result.get("status") == "passed":
                         _store_source_validation(validation_key, validation_result)
+                else:
+                    # The cached generated tree belongs to this source/commit,
+                    # but the display ref is per request: never freeze the ref
+                    # from the first launch that warmed the cache.
+                    validation_result = dict(validation_result)
+                    validation_result["repo_url"] = source_repo_url
+                    validation_result["requested_ref"] = ref
+                    validation_result["resolved_commit"] = commit
             generated_assets, generated_files = _generated_assets_from_load_test(
                 validation_result
             )
@@ -3657,8 +3726,9 @@ def asset_snapshot_json(snapshot: AgentAssetSnapshot, assets: list[AgentAsset]) 
         "source_archive_digest": (snapshot.manifest_json or {}).get("source_archive_digest"),
         "source_archive_size": (snapshot.manifest_json or {}).get("source_archive_size"),
         # Issue #493: the frozen base/overlay provenance of an effective
-        # snapshot. ``None``/missing keeps base-only snapshots unchanged.
-        "asset_layers": (snapshot.manifest_json or {}).get("asset_layers"),
+        # snapshot; a base-only/legacy snapshot gets a synthesized base layer
+        # so the runner diagnostics match the status/results read model.
+        "asset_layers": snapshot_asset_layers(snapshot),
         "assets": [
             {
                 "asset_type": asset.asset_type,

@@ -14,6 +14,7 @@ scope:
   - runner/**
   - tests/**
   - docs/**
+  - plans/2026-12-05-pr494-review.md
 adr: []
 github:
   number: 493

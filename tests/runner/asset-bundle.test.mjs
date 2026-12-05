@@ -139,7 +139,15 @@ test("rejects a tampered bundle or mismatched tree digest", () => {
 
 test("missing snapshot means no injection; missing URL is an explicit failure", async () => {
   const workspace = mkdtempSync(join(tmpdir(), "asset-bundle-"));
+  // A repository-provided project .claude must not survive even when the run
+  // has no asset source (issue #493).
+  mkdirSync(join(workspace, ".claude", "skills", "repo-stale"), { recursive: true });
+  writeFileSync(join(workspace, ".claude", "skills", "repo-stale", "SKILL.md"), "# stale\n");
   assert.deepEqual(await materializeSnapshot({}, workspace), []);
+  assert.throws(
+    () => readFileSync(join(workspace, ".claude", "skills", "repo-stale", "SKILL.md")),
+    /ENOENT/,
+  );
   await assert.rejects(
     () =>
       materializeSnapshot(
