@@ -58,6 +58,15 @@ node runner/scripts/real-task.mjs \
 
 冷启动 Runner 在公开镜像源之前先尝试任务下发的 OSS 镜像 tar（`image_tarball`）：`curl` 下载到临时文件、`docker load -i`、`docker image inspect` 校验，任何一步失败都回退 `image_sources`，并写 `trace/image-tarball.json`（只含 key/host，不含签名 URL）。`lib/image-tarball.mjs` 用 `lib/run-command.mjs` 异步执行这些命令，下载/加载期间不阻塞事件循环；`scripts/real-task.mjs` 在解析镜像时调用，并以同样方式异步执行 `git checkout`。发布在固定主机用 `scripts/publish-dataset-image.sh`，与后端 `python -m app.manage dataset-image` 共用确定性 key。平台在启动前自动补齐缺失的数据集镜像 tar（#290）；Runner 侧的 tar 优先/公开源回退契约不变。
 
+## 数据集镜像缓存清理（M8 #496）
+
+fixed runner 会把 `swebench/...` 数据集镜像长期留在宿主 Docker 以加速 fixed-pool 评测；100 用例的 run 曾累计 44 个镜像（约 70G）并占满 79G 的 `/data`。`scripts/image-cache-gc.mjs` 负责有界回收，OSS 镜像 tar 仍是唯一持久缓存，删除后 `image-tarball.mjs` 会按 `image_tarball` 重新下载/load。
+
+- 清理集合：仓库 glob（默认 `swebench/*`）、未被任何容器（`docker ps -a`）使用、且超出宽限期的镜像。
+- 水位：`/data` 使用率超过 `RUNNER_IMAGE_GC_HIGH_WATERMARK_PERCENT`（默认 80）时，把宽限期缩短到 `RUNNER_IMAGE_GC_PRESSURE_MIN_AGE_SECONDS`（默认 120）并优先删除最旧的未使用镜像，直到回落到 `RUNNER_IMAGE_GC_LOW_WATERMARK_PERCENT`（默认 65）；平时按 `RUNNER_IMAGE_GC_MAX_IMAGES`（默认 12）与 `RUNNER_IMAGE_GC_MAX_AGE_SECONDS`（默认 7 天）保留。
+- 触发：`.github/workflows/eval-shard.yml` 在每个用例结束的 `always()` 步骤执行一次；`.github/workflows/image-cache-gc.yml` 每 6 小时在 `pool-fixed-linux` 标签的宿主上兜底执行一次。两者都是 best effort，清理失败不会改变用例结果。
+- 日志：每次输出删除数、失败数、估算释放字节与 `df -h <路径>` 前后水位；`--record-path` 可落一份 JSON，`--dry-run` 只打印计划。
+
 ## 脚本包预置（M8-47）
 
 spot 启动时 cloud-init 在 `/opt/eval/runner-scripts/eval-runner-scripts-<md5>.tar.gz` 预置与 OSS 同一份内容寻址脚本包。自定义镜像可用同一发布命令烘焙：

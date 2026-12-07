@@ -99,12 +99,37 @@ test("eval-shard reports a pre-started bootstrap failure without the scripts bun
   assert.equal(execute.includes('"x-runner-id"'), false);
   // The callback must work when the scripts bundle/checkout already failed.
   const stepStart = execute.indexOf("name: Report bootstrap failure");
-  const step = execute.slice(stepStart);
+  // Bound the step at the next `- name:` so later best-effort steps (for
+  // example the #496 image-cache cleanup) do not get folded into this check.
+  const nextStep = execute.indexOf("- name:", stepStart + 1);
+  const step = execute.slice(stepStart, nextStep >= 0 ? nextStep : undefined);
   assert.equal(step.includes("real-task.mjs"), false);
   assert.equal(step.includes("EVAL_SCRIPTS_DIR"), false);
   // The retry dispatch is still driven by the platform; the workflow just
   // posts the failure and never creates attempts itself.
   assert.equal(step.includes("dispatch_key"), false);
+});
+
+test("eval-shard bounds the dataset image cache after every case", () => {
+  const execute = jobBlock(workflow(), "execute");
+  for (const expected of [
+    "name: Bound the dataset image cache",
+    "if: always()",
+    "continue-on-error: true",
+    "runner/scripts/image-cache-gc.mjs",
+    "RUNNER_IMAGE_GC_DF_PATH",
+  ]) {
+    assert.ok(execute.includes(expected), `execute cache cleanup missing ${expected}`);
+  }
+});
+
+test("the image-cache-gc timer targets the fixed pool", () => {
+  const timerPath = join(repoRoot, ".github", "workflows", "image-cache-gc.yml");
+  const text = readFileSync(timerPath, "utf8");
+  assert.match(text, /cron: "23 \*\/6 \* \* \*"/);
+  assert.ok(text.includes("runs-on: [self-hosted, linux, eval, pool-fixed-linux]"));
+  assert.ok(text.includes("node runner/scripts/image-cache-gc.mjs"));
+  assert.ok(text.includes("continue-on-error: true"));
 });
 
 test("eval-shard keeps one workflow run per shard and the bootstrap", () => {

@@ -1,0 +1,42 @@
+# Scheduled bounded cleanup for the fixed runner's dataset image cache.
+#
+# M8 (#496): the fixed runner keeps SWE-bench images in the host Docker cache
+# for speed, but a 100-case run loaded 44 images (~70 GiB) and filled the
+# 79 GiB /data disk. The eval-shard workflow also runs the same cleanup after
+# every case; this timer covers an idle host and hosts that only ran cases
+# before the per-case step was deployed.
+#
+# The job targets the fixed pool by its unique label. Spot runners are
+# ephemeral and have their own disk, so they are not part of this schedule.
+name: image-cache-gc
+
+on:
+  schedule:
+    # Every six hours, off the hour to avoid the repo's other cron jobs.
+    - cron: "23 */6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: image-cache-gc
+  cancel-in-progress: false
+
+jobs:
+  gc:
+    name: bound dataset image cache
+    runs-on: [self-hosted, linux, eval, pool-fixed-linux]
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Bound the dataset image cache
+        continue-on-error: true
+        env:
+          RUNNER_IMAGE_GC_DF_PATH: ${{ vars.RUNNER_IMAGE_GC_DF_PATH || '/data' }}
+          RUNNER_IMAGE_GC_MAX_IMAGES: ${{ vars.RUNNER_IMAGE_GC_MAX_IMAGES || '12' }}
+          RUNNER_IMAGE_GC_MAX_AGE_SECONDS: ${{ vars.RUNNER_IMAGE_GC_MAX_AGE_SECONDS || '604800' }}
+        run: node runner/scripts/image-cache-gc.mjs
