@@ -749,3 +749,29 @@ jobs:
             process.exitCode = 1;
           });
           NODE
+
+      # M8 (#496): the fixed runner deliberately keeps SWE-bench images in the
+      # host Docker cache, but nothing bounded that cache; 44 images filled the
+      # 79 GiB /data disk. Run one bounded cleanup after every case. The step is
+      # best effort: cleanup must never change the case result, and the OSS tar
+      # remains the durable cache so a removed image can be loaded again.
+      - name: Bound the dataset image cache
+        if: always()
+        continue-on-error: true
+        timeout-minutes: 10
+        env:
+          RUNNER_IMAGE_GC_DF_PATH: ${{ vars.RUNNER_IMAGE_GC_DF_PATH || '/data' }}
+          RUNNER_IMAGE_GC_MAX_IMAGES: ${{ vars.RUNNER_IMAGE_GC_MAX_IMAGES || '12' }}
+          RUNNER_IMAGE_GC_MAX_AGE_SECONDS: ${{ vars.RUNNER_IMAGE_GC_MAX_AGE_SECONDS || '604800' }}
+        run: |
+          set -uo pipefail
+          if [ -z "${EVAL_SCRIPTS_DIR:-}" ]; then
+            echo "image-cache-gc: scripts directory unavailable; skipping"
+            exit 0
+          fi
+          cd "$EVAL_SCRIPTS_DIR"
+          if [ ! -f runner/scripts/image-cache-gc.mjs ]; then
+            echo "image-cache-gc: script not present in this scripts bundle; skipping"
+            exit 0
+          fi
+          node runner/scripts/image-cache-gc.mjs

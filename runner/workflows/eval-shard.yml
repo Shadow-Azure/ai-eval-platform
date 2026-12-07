@@ -86,3 +86,16 @@ jobs:
             --case "${{ matrix.case.id }}" \
             --state-dir "$RUNNER_STATE_DIR" \
             --object-store-root "$RUNNER_OBJECT_ROOT"
+
+      # M8 (#496): bound the host dataset image cache after every case. The
+      # cleanup is best effort and cannot change the case result; the OSS
+      # tarball remains the durable cache and is reloaded on the next case.
+      - name: Bound the dataset image cache
+        if: always()
+        continue-on-error: true
+        timeout-minutes: 10
+        env:
+          RUNNER_IMAGE_GC_DF_PATH: ${{ vars.RUNNER_IMAGE_GC_DF_PATH || '/data' }}
+          RUNNER_IMAGE_GC_MAX_IMAGES: ${{ vars.RUNNER_IMAGE_GC_MAX_IMAGES || '12' }}
+          RUNNER_IMAGE_GC_MAX_AGE_SECONDS: ${{ vars.RUNNER_IMAGE_GC_MAX_AGE_SECONDS || '604800' }}
+        run: node runner/scripts/image-cache-gc.mjs
