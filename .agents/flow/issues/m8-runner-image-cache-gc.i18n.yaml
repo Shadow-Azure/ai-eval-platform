@@ -1,5 +1,5 @@
 # 双语配对一致性记录（docs/i18n/README.md）：两侧在最后一次确认一致状态下的
 # git blob hash。两种语言同等权威；编辑任一侧后带上另一侧，然后重录：
 #   pnpm run record:i18n -- .agents/flow/issues/m8-runner-image-cache-gc.md
-m8-runner-image-cache-gc.md: 148d57667504e85b0a1c390fa43f8e870e04a114
-m8-runner-image-cache-gc.en.md: b1463dce6ea0f08a122484aa9584ca12f83f7695
+m8-runner-image-cache-gc.md: ae602c0ed62f4963994109fbdad5ce3d76787f68
+m8-runner-image-cache-gc.en.md: ef6a4714e6d418b68052615eb0871b51ed879abd
