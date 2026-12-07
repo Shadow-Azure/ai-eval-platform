@@ -3,16 +3,19 @@
 DEPLOY_DIR="${DEPLOY_DIR:-/opt/ai-eval-platform}"
 ENV_FILE="$DEPLOY_DIR/.env"
 COMPOSE_FILE="$DEPLOY_DIR/deploy/docker-compose.prod.yml"
-COMPOSE_VPC_FILE="$DEPLOY_DIR/deploy/docker-compose.vpc.yml"
-# M5-08: add the VPC callback binding only when the host .env pins a
-# non-loopback address. Reading .env directly (instead of the shell env) keeps
+# #499: the base production compose binds the API to both loopback (fixed
+# runner) and this VPC address (ephemeral spot runners), so it is required and
+# must not be loopback. Reading .env directly (instead of the shell env) keeps
 # deploy.sh, rollback.sh and manual compose runs in agreement.
 API_BIND_ADDRESS="${API_BIND_ADDRESS:-$(sed -n 's/^API_BIND_ADDRESS=//p' "$ENV_FILE" 2>/dev/null | tail -1)}"
-COMPOSE_FILES=(-f "$COMPOSE_FILE")
-if [ -n "$API_BIND_ADDRESS" ] && [ "$API_BIND_ADDRESS" != "127.0.0.1" ] && [ "$API_BIND_ADDRESS" != "localhost" ]; then
-  COMPOSE_FILES+=(-f "$COMPOSE_VPC_FILE")
-fi
-COMPOSE=(docker compose --env-file "$ENV_FILE" "${COMPOSE_FILES[@]}")
+case "$API_BIND_ADDRESS" in
+  "" | 127.0.0.1 | localhost)
+    echo "deploy: API_BIND_ADDRESS must be the host VPC private address (for example 172.30.39.143), not '${API_BIND_ADDRESS:-}'" >&2
+    echo "deploy: refusing to start an API that only listens on loopback; spot runners could not register" >&2
+    exit 1
+    ;;
+esac
+COMPOSE=(docker compose --env-file "$ENV_FILE" -f "$COMPOSE_FILE")
 STARTED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 DEPLOY_ENVIRONMENT="${DEPLOY_ENVIRONMENT:-production}"
 DEPLOY_TRIGGERED_BY="${DEPLOY_TRIGGERED_BY:-github-actions}"

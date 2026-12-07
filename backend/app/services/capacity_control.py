@@ -46,6 +46,7 @@ from ..models import (
 )
 from ..money import Money, money_str
 from . import spot_fallback
+from .capacity import QUEUE_REASON_RUNNER_CALLBACK_UNREACHABLE
 from .provisioning import (
     InstanceSpec,
     PriceQuote,
@@ -53,6 +54,7 @@ from .provisioning import (
     ProvisionerError,
     get_provisioner,
 )
+from .runner_callback import probe_runner_callback
 
 #: Reasons persisted on ``resource_pool.capacity_reason`` (design 06 §6.1).
 REASON_PRICE_ABOVE_THRESHOLD = "resource_price_above_threshold"
@@ -64,6 +66,9 @@ REASON_PROVISIONING_FAILED = "resource_provisioning_failed"
 REASON_PROVIDER_AUTH_FAILED = "resource_provider_auth_failed"
 REASON_ACCOUNT_BALANCE_INSUFFICIENT = "resource_account_balance_insufficient"
 REASON_RUNNER_REGISTRATION_UNAVAILABLE = "runner_registration_unavailable"
+#: The pool has queue demand and no live runner, but the address spot instances
+#: use to download the runner and report heartbeats is not reachable (#499).
+REASON_RUNNER_CALLBACK_UNREACHABLE = QUEUE_REASON_RUNNER_CALLBACK_UNREACHABLE
 
 EVENT_CAPACITY_UPDATED = "resource.capacity.updated"
 EVENT_CAPACITY_SCALED_DOWN = "resource.capacity.scaled_down"
@@ -75,6 +80,9 @@ EVENT_INSTANCE_REGISTERED = "resource.instance.registered"
 EVENT_INSTANCE_INTERRUPTED = "resource.instance.interrupted"
 EVENT_INSTANCE_CREATE_TIMEOUT = "resource.instance.create_timeout"
 EVENT_PROVIDER_SYNC_FAILED = "resource.provider.sync_failed"
+#: One alert per callback outage window; the queue is stalled even though the
+#: capacity controller keeps retrying instance creation.
+EVENT_RUNNER_CALLBACK_UNREACHABLE = "resource.runner_callback.unreachable"
 
 PROVISIONING_MODE_SPOT = "spot"
 PROVISIONING_MODE_FIXED = "fixed"
@@ -360,6 +368,7 @@ def _build_state(
     connection: Connection | None,
     quote: PriceQuote | None,
     quote_error: ProvisionerError | None = None,
+    use_persisted_reason: bool = True,
 ) -> dict[str, Any]:
     queued = _queued_attempts(session, pool)
     idle = _runner_count(
@@ -401,6 +410,19 @@ def _build_state(
     )
     if quote_error is not None:
         reason = _provisioning_reason(quote_error.code)
+    # #499: keep showing the callback outage between reconcile ticks. The
+    # persisted reason is only reused while the pool still has queue demand and
+    # no live runner; a healthy registration or a fresh controller pass clears
+    # it again. The controller itself always starts from the fresh reason so it
+    # can clear a recovered outage.
+    if (
+        use_persisted_reason
+        and pool.capacity_reason == REASON_RUNNER_CALLBACK_UNREACHABLE
+        and queued > 0
+        and live == 0
+        and reason in (REASON_CAPACITY_SCALE_UP, None)
+    ):
+        reason = REASON_RUNNER_CALLBACK_UNREACHABLE
     price = quote.price_cny if quote is not None else None
     return {
         "pool_id": pool.id,
@@ -854,6 +876,7 @@ def reconcile_pool(
         connection=connection,
         quote=quote,
         quote_error=quote_error,
+        use_persisted_reason=False,
     )
 
     reason = state["capacity_reason"]
@@ -925,6 +948,52 @@ def reconcile_pool(
         # no longer consecutive.
         for run in spot_fallback.waiting_runs_for_pool(session, pool):
             spot_fallback.reset_supply_blocks(session, run=run, now=now)
+
+    # #499: while the controller is trying to add capacity but no runner ever
+    # goes live, verify that spot instances can reach the callback entry. A
+    # missing VPC binding otherwise looks like ordinary capacity_waiting until
+    # every batch is reclaimed with register_timeout.
+    timeouts = int(synced.get("timeouts", 0) or 0)
+    if (
+        settings.runner_callback_probe_enabled
+        and state["queued_attempts"] > 0
+        and state["live_runners"] == 0
+        and (reason == REASON_CAPACITY_SCALE_UP or timeouts > 0)
+    ):
+        probe = probe_runner_callback(
+            settings.runner_callback_base_url,
+            timeout=settings.runner_callback_probe_timeout_seconds,
+        )
+        if probe.configured and probe.reachable is False:
+            pool.capacity_reason = REASON_RUNNER_CALLBACK_UNREACHABLE
+            append_resource_event(
+                session,
+                pool,
+                EVENT_RUNNER_CALLBACK_UNREACHABLE,
+                {
+                    "reason": REASON_RUNNER_CALLBACK_UNREACHABLE,
+                    "url": probe.url,
+                    "host": probe.host,
+                    "error": probe.error,
+                    "status_code": probe.status_code,
+                    "latency_ms": probe.latency_ms,
+                    "register_timeouts": timeouts,
+                    "queued_attempts": state["queued_attempts"],
+                    "live_runners": state["live_runners"],
+                    "starting_instances": state["starting_instances"],
+                },
+                dedupe_key=(
+                    f"{pool.id}:runner_callback_unreachable:"
+                    f"{probe.url}:{now:%Y-%m-%dT%H}"
+                ),
+            )
+            state["runner_callback"] = {
+                "url": probe.url,
+                "host": probe.host,
+                "reachable": probe.reachable,
+                "status_code": probe.status_code,
+                "error": probe.error,
+            }
 
     reported_reason = pool.capacity_reason
     append_resource_event(

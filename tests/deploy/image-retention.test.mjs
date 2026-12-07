@@ -47,8 +47,12 @@ function writeSandbox({ images, containers = [], previous = {}, locked = [] }) {
   mkdirSync(bin);
   mkdirSync(join(host, ".state"), { recursive: true });
   // common.sh reads API_BIND_ADDRESS from the host .env at source time; the
-  // file exists on the real host, so the fixture creates one too.
-  writeFileSync(join(host, ".env"), "# managed by the deploy workflow\n");
+  // file exists on the real host, so the fixture creates one too. #499 made a
+  // non-loopback value mandatory for the base compose.
+  writeFileSync(
+    join(host, ".env"),
+    "# managed by the deploy workflow\nAPI_BIND_ADDRESS=172.30.39.143\n",
+  );
 
   const lines = (items) => (items.length === 0 ? "" : `${items.join("\n")}\n`);
   writeFileSync(

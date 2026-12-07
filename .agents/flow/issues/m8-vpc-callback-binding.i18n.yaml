@@ -1,0 +1,5 @@
+# 双语配对一致性记录（docs/i18n/README.md）：两侧在最后一次确认一致状态下的
+# git blob hash。两种语言同等权威；编辑任一侧后带上另一侧，然后重录：
+#   pnpm run record:i18n -- .agents/flow/issues/m8-vpc-callback-binding.md
+m8-vpc-callback-binding.md: 31e36618a4b2e250b90bf095a93d739d8a6358fc
+m8-vpc-callback-binding.en.md: c69ca3e2eb2d7f7ca36a9c7fbaf9dec58265cc78

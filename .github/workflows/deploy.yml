@@ -217,9 +217,11 @@ jobs:
       RUNNER_EGRESS_PROXY_PUBLIC_BIND_ADDRESS: ${{ secrets.RUNNER_EGRESS_PROXY_PUBLIC_BIND_ADDRESS }}
       # M8-14: public host used for the unified proxy URL (all pools).
       ECS_HOST: ${{ secrets.ECS_HOST }}
-      # M5-08: VPC-only Runner callback entry. Empty keeps the loopback
-      # default and disables the VPC port binding; set both secrets in the
-      # production environment to let spot runners reach the API.
+      # M5-08 / #499: required VPC Runner callback address. The base compose
+      # always publishes loopback plus this address, so a missing or loopback
+      # value fails the deploy instead of silently producing an API that spot
+      # runners cannot reach. RUNNER_CALLBACK_BASE_URL derives from it unless
+      # an explicit override (DNS name or different port) is configured.
       API_BIND_ADDRESS: ${{ secrets.API_BIND_ADDRESS }}
       RUNNER_CALLBACK_BASE_URL: ${{ secrets.RUNNER_CALLBACK_BASE_URL }}
       # M5-11: the api derives the permanent proxy URL from
@@ -267,6 +269,13 @@ jobs:
           : "${RUNNER_TASK_SECRET:?RUNNER_TASK_SECRET secret is required}"
           : "${RUNNER_HEARTBEAT_TOKEN:?RUNNER_HEARTBEAT_TOKEN secret is required}"
           : "${RUNNER_ADMIN_TOKEN:?RUNNER_ADMIN_TOKEN secret is required}"
+          : "${API_BIND_ADDRESS:?API_BIND_ADDRESS secret is required}"
+          case "$API_BIND_ADDRESS" in
+            127.0.0.1|localhost)
+              echo "API_BIND_ADDRESS must be the host VPC private address, not $API_BIND_ADDRESS" >&2
+              exit 1
+              ;;
+          esac
           : "${RUNNER_SCRIPTS_BUNDLE_NAME:?RUNNER_SCRIPTS_BUNDLE_NAME is required}"
           : "${RUNNER_SCRIPTS_BUNDLE_SHA256:?RUNNER_SCRIPTS_BUNDLE_SHA256 is required}"
           : "${RUNNER_SCRIPTS_BUNDLE_SIZE:?RUNNER_SCRIPTS_BUNDLE_SIZE is required}"

@@ -31,6 +31,9 @@ os.environ.setdefault("REDIS_URL", "")
 # Dataset tests must not depend on public registry/network availability.
 os.environ.setdefault("DATASET_IMAGE_REGISTRIES", "")
 os.environ.setdefault("DATASET_IMAGE_CHECK_ENABLED", "false")
+# #499: the operations/capacity callback probe would call a real URL. Tests
+# enable it only where they monkeypatch the probe result.
+os.environ.setdefault("RUNNER_CALLBACK_PROBE_ENABLED", "false")
 
 from app.config import get_settings  # noqa: E402
 from app.db import get_session  # noqa: E402
