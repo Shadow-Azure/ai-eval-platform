@@ -24,7 +24,14 @@ from sqlalchemy.orm import Session
 
 from ..agent_timeout import dispatch_timeout_seconds, job_timeout_minutes
 from ..config import Settings, get_settings
-from ..models import EvalCaseAttempt, EvalCaseRun, EvalEvent, EvalRun, Outbox
+from ..models import (
+    EvalCaseAttempt,
+    EvalCaseRun,
+    EvalEvent,
+    EvalRun,
+    Outbox,
+    ResourcePool,
+)
 from . import capacity, evaluations, lifecycle, queue_lease
 from .evaluations import SHARD_DISPATCH_TOPIC, refresh_run_progress
 from .github_dispatch import (
@@ -60,6 +67,19 @@ def _capacity_decision(
     cap = capacity.effective_concurrency(session, run, settings=settings, now=now)
     run.effective_concurrency = cap
     if cap <= 0:
+        # #499: surface the pool's real blocker (an unreachable Runner callback)
+        # instead of the generic capacity_waiting the controller already knows.
+        pool = (
+            session.get(ResourcePool, run.resource_pool_id)
+            if run.resource_pool_id
+            else None
+        )
+        if (
+            pool is not None
+            and pool.capacity_reason
+            == capacity.QUEUE_REASON_RUNNER_CALLBACK_UNREACHABLE
+        ):
+            return cap, capacity.QUEUE_REASON_RUNNER_CALLBACK_UNREACHABLE
         return cap, capacity.QUEUE_REASON_CAPACITY_WAITING
 
     released_shards = int(

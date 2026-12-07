@@ -28,6 +28,8 @@ services:
 
   api:
     image: ${API_IMAGE:?API_IMAGE required}
+    # #499: a crashed API must come back on its own.
+    restart: unless-stopped
     environment:
       DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-eval}:${POSTGRES_PASSWORD:?}@postgres:5432/${POSTGRES_DB:-eval}
       # M3-06 operations status: provisioned database storage capacity in bytes
@@ -123,11 +125,15 @@ services:
       # source file; both services must see the same path.
       - dataset_imports:/tmp/eval-dataset-imports
     # Fixed runners and the heartbeat agent run on the API host and reach the
-    # platform via loopback (PLATFORM_BASE_URL=http://127.0.0.1:8000). The
-    # optional docker-compose.vpc.yml override adds the VPC address used by
-    # ephemeral spot runners without dropping this loopback binding.
+    # platform via loopback (PLATFORM_BASE_URL=http://127.0.0.1:8000), while
+    # ephemeral spot runners in the VPC need the host's private address. Both
+    # bindings are part of the base compose contract (#499): a plain
+    # `docker compose -f deploy/docker-compose.prod.yml up -d api` must never
+    # produce an API that only listens on loopback. The security group remains
+    # the network boundary (TCP 8000 from the VPC CIDR only, no public ingress).
     ports:
       - "127.0.0.1:8000:8000"
+      - "${API_BIND_ADDRESS:?API_BIND_ADDRESS required in production}:8000:8000"
     depends_on:
       postgres:
         condition: service_healthy
@@ -147,6 +153,9 @@ services:
   worker:
     image: ${API_IMAGE:?API_IMAGE required}
     command: ["worker"]
+    # #499: keep the capacity loop alive after a worker crash (for example the
+    # ENOSPC exit that stalled scheduling for hours in the #496 incident).
+    restart: unless-stopped
     environment:
       DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-eval}:${POSTGRES_PASSWORD:?}@postgres:5432/${POSTGRES_DB:-eval}
       REDIS_URL: redis://redis:6379/0

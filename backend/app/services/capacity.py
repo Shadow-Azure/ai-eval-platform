@@ -23,7 +23,14 @@ from ..models import EvalCaseAttempt, EvalCaseRun, EvalRun, ResourcePool, Runner
 # Values persisted on ``eval_run.queue_reason``; NULL means "not waiting".
 QUEUE_REASON_CAPACITY_WAITING = "capacity_waiting"
 QUEUE_REASON_CONCURRENCY_CAP = "concurrency_cap"
-QUEUE_REASONS = (QUEUE_REASON_CAPACITY_WAITING, QUEUE_REASON_CONCURRENCY_CAP)
+# #499: the pool has demand but no runner can register because the callback
+# entry (runner tarball download + heartbeat) is unreachable.
+QUEUE_REASON_RUNNER_CALLBACK_UNREACHABLE = "runner_callback_unreachable"
+QUEUE_REASONS = (
+    QUEUE_REASON_CAPACITY_WAITING,
+    QUEUE_REASON_CONCURRENCY_CAP,
+    QUEUE_REASON_RUNNER_CALLBACK_UNREACHABLE,
+)
 
 # Attempt states that prove a shard has already been released to GitHub.
 # ``pending`` means "not released yet" and must not consume capacity.

@@ -40,6 +40,7 @@ from ..models import (
 from ..services.identity import AuthContext
 from ..services.object_store import ObjectStoreError, object_store_from_settings
 from ..services.operations import WORKER_HEARTBEAT_NAME
+from ..services.runner_callback import RunnerCallbackProbe, probe_runner_callback
 from .dependencies import require_admin
 
 router = APIRouter(tags=["operations"])
@@ -397,6 +398,77 @@ def _object_storage_snapshot(
     )
 
 
+def _runner_callback_snapshot(
+    settings: Settings,
+) -> tuple[dict[str, object], dict[str, object]]:
+    """Probe the callback address ephemeral runners actually use (#499).
+
+    Loopback liveness is not enough: a missing VPC binding leaves the API
+    healthy while spot bootstrap cannot download the runner tarball or post a
+    heartbeat. Report the exact configured URL so the operations page names the
+    unreachable entry instead of showing every service as healthy.
+    """
+
+    configured_url = settings.runner_callback_base_url
+    if settings.runner_callback_probe_enabled and configured_url:
+        probe = probe_runner_callback(
+            configured_url,
+            timeout=settings.runner_callback_probe_timeout_seconds,
+        )
+    else:
+        probe = RunnerCallbackProbe(
+            url="",
+            host="",
+            configured=False,
+            reachable=None,
+            status_code=None,
+            latency_ms=None,
+            error=None,
+        )
+    detail: dict[str, object] = {
+        "configured": probe.configured,
+        "url": probe.url or None,
+        "host": probe.host or None,
+        "reachable": probe.reachable,
+        "status_code": probe.status_code,
+        "latency_ms": probe.latency_ms,
+        "error": probe.error,
+    }
+    if not probe.configured:
+        summary = "未配置 RUNNER_CALLBACK_BASE_URL 或探活已关闭"
+        detail["status"] = "disabled"
+        detail["summary"] = summary
+        return (
+            _service("runner_callback", "Runner 回调入口", "disabled", summary),
+            detail,
+        )
+    if probe.reachable:
+        summary = f"{probe.url} 可达"
+        detail.update(status="ok", summary=summary)
+        return (
+            _service(
+                "runner_callback",
+                "Runner 回调入口",
+                "ok",
+                summary,
+                probe.latency_ms,
+            ),
+            detail,
+        )
+    summary = f"{probe.url} 不可达（{probe.error or '连接失败'}）"
+    detail.update(status="degraded", summary=summary)
+    return (
+        _service(
+            "runner_callback",
+            "Runner 回调入口",
+            "degraded",
+            summary,
+            probe.latency_ms,
+        ),
+        detail,
+    )
+
+
 def _resource_snapshot(session: Session, tenant_id: str) -> dict[str, object]:
     try:
         runners = list(
@@ -601,6 +673,7 @@ def operations_status(
 
     redis_service, redis_detail = _redis_snapshot(settings)
     object_service, object_detail = _object_storage_snapshot(settings)
+    callback_service, callback_detail = _runner_callback_snapshot(settings)
 
     services = [
         _service("api", "控制面 API", "ok", "请求处理正常", _elapsed_ms(started)),
@@ -613,6 +686,7 @@ def operations_status(
         ),
         redis_service,
         object_service,
+        callback_service,
         _runner_service(resources),
         _worker_service(session, settings, now) if database_ok else _service(
             "worker", "调度 Worker", "unknown", "数据库不可用，无法读取心跳"
@@ -637,4 +711,5 @@ def operations_status(
         "database": database,
         "redis": redis_detail,
         "object_storage": object_detail,
+        "runner_callback": callback_detail,
     }

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 
@@ -186,21 +187,46 @@ test("deployment record writes status, image digest and migration revision", () 
   }
 });
 
-test("production runner callback entry stays VPC-only and keeps loopback", () => {
+test("base production compose always keeps the VPC runner callback binding", () => {
   const compose = read("deploy/docker-compose.prod.yml");
   assert.ok(compose.includes('"127.0.0.1:8000:8000"'), "compose must keep the loopback binding");
+  assert.ok(
+    compose.includes('"${API_BIND_ADDRESS:?API_BIND_ADDRESS required in production}:8000:8000"'),
+    "the base compose must require and publish the VPC callback address",
+  );
   for (const expected of ["RUNNER_CALLBACK_BASE_URL", "RUNNER_SPOT_RUNNER_TARBALL_URL"]) {
     const mappings = compose.match(new RegExp(`^\\s+${expected}: \\$\\{${expected}`, "gm")) ?? [];
     assert.equal(mappings.length, 2, `compose should pass ${expected} to api and worker`);
   }
-
-  const override = read("deploy/docker-compose.vpc.yml");
-  assert.ok(override.includes("${API_BIND_ADDRESS}:8000:8000"));
+  for (const service of ["api", "worker"]) {
+    const section = compose.slice(compose.indexOf(`\n  ${service}:`));
+    const nextService = section.slice(1).search(/\n  [a-z][a-z0-9-]*:/);
+    assert.ok(
+      section.slice(0, nextService + 1).includes("restart: unless-stopped"),
+      `${service} must restart after a crash`,
+    );
+  }
+  assert.equal(
+    existsSync(join(root, "deploy/docker-compose.vpc.yml")),
+    false,
+    "the optional VPC override must not come back",
+  );
 
   const common = read("deploy/common.sh");
-  assert.ok(common.includes("docker-compose.vpc.yml"));
+  assert.equal(common.includes("docker-compose.vpc.yml"), false);
   assert.ok(common.includes("API_BIND_ADDRESS"));
-  assert.ok(common.includes("127.0.0.1"), "the override must be skipped for loopback");
+  assert.ok(common.includes("refusing to start an API that only listens on loopback"));
+
+  const deploy = read("deploy/deploy.sh");
+  assert.ok(
+    deploy.includes('curl -fsS --max-time 5 "http://${API_BIND_ADDRESS}:8000/readyz"'),
+    "deploy must probe the VPC callback address, not only loopback",
+  );
+  assert.ok(
+    deploy.indexOf('curl -fsS --max-time 5 "http://${API_BIND_ADDRESS}:8000/readyz"') >
+      deploy.indexOf("wait_ready 30"),
+    "the VPC probe must run together with the health check",
+  );
 
   const workflow = read(".github/workflows/deploy.yml");
   const writer = read("deploy/write-managed-env.sh");
@@ -217,6 +243,33 @@ test("production runner callback entry stays VPC-only and keeps loopback", () =>
     workflow.includes('callback_base_url="http://${API_BIND_ADDRESS}:8000"'),
     "callback base URL should be derived from API_BIND_ADDRESS",
   );
+});
+
+test("docker compose config renders both host bindings from the base file", (t) => {
+  const version = spawnSync("docker", ["compose", "version"], { encoding: "utf8" });
+  if (version.error?.code === "ENOENT" || version.status !== 0) {
+    t.skip("docker compose is not installed in this environment");
+    return;
+  }
+  const env = {
+    ...process.env,
+    API_IMAGE: "registry.example.test/api:pinned",
+    WEB_IMAGE: "registry.example.test/web:pinned",
+    POSTGRES_PASSWORD: "test-password",
+    API_BIND_ADDRESS: "172.30.39.143",
+  };
+  const result = spawnSync(
+    "docker",
+    ["compose", "-f", "deploy/docker-compose.prod.yml", "config"],
+    { cwd: root, env, encoding: "utf8" },
+  );
+  assert.equal(
+    result.status,
+    0,
+    `docker compose config failed:\n${result.stderr || result.stdout}`,
+  );
+  assert.match(result.stdout, /host_ip:\s*127\.0\.0\.1/);
+  assert.match(result.stdout, /host_ip:\s*172\.30\.39\.143/);
 });
 
 test("self-evolution public base URL falls back to ECS_HOST", () => {

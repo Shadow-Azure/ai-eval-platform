@@ -106,6 +106,14 @@ if ! wait_ready 30; then
   echo "deploy: health check failed" >&2
   false
 fi
+# #499: loopback readiness only proves the API process is up. A deployment
+# that lost the VPC port binding looked healthy while every spot instance
+# failed to download the runner tarball and timed out with register_timeout.
+# Probe the exact address ephemeral runners use before declaring success.
+if ! curl -fsS --max-time 5 "http://${API_BIND_ADDRESS}:8000/readyz" >/dev/null; then
+  echo "deploy: VPC callback address http://${API_BIND_ADDRESS}:8000/readyz is unreachable; spot runners could not register" >&2
+  false
+fi
 stage_finish success "/readyz 通过"
 
 # M8 (#436): the image-prep worker is the only consumer of the dataset image

@@ -963,6 +963,92 @@ def test_reconcile_pools_counts_one_spot_pool(
     assert _utc(pool.last_checked_at) == now
 
 
+def test_reconcile_pool_reports_runner_callback_outage(
+    session: Session,
+    scope: dict[str, str],
+    configure_settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#499: queue + no live runner + unreachable callback is a real reason."""
+
+    from app.services.runner_callback import RunnerCallbackProbe
+
+    configure_settings(
+        RUNNER_CALLBACK_PROBE_ENABLED="true",
+        RUNNER_CALLBACK_BASE_URL="http://172.30.39.143:8000",
+    )
+    settings = get_settings()
+    fake = FakeProvisioner(sync_counts={"timeouts": 1})
+    pool = _spot_pool_with_connection(session, scope, max_capacity=3)
+    _queued_cases(session, scope, pool, 2)
+    now = datetime.now(UTC)
+    unreachable = RunnerCallbackProbe(
+        url="http://172.30.39.143:8000",
+        host="172.30.39.143",
+        configured=True,
+        reachable=False,
+        status_code=None,
+        latency_ms=2,
+        error="URLError",
+    )
+    monkeypatch.setattr(
+        capacity_control, "probe_runner_callback", lambda *a, **k: unreachable
+    )
+
+    state = capacity_control.reconcile_pool(
+        session, pool, settings=settings, now=now, provisioner=fake
+    )
+
+    assert state["capacity_reason"] == capacity_control.REASON_RUNNER_CALLBACK_UNREACHABLE
+    assert pool.capacity_reason == capacity_control.REASON_RUNNER_CALLBACK_UNREACHABLE
+    assert state["runner_callback"]["reachable"] is False
+    events = list(
+        session.scalars(
+            select(ResourceEvent).where(
+                ResourceEvent.event_type
+                == capacity_control.EVENT_RUNNER_CALLBACK_UNREACHABLE
+            )
+        )
+    )
+    assert len(events) == 1
+    assert events[0].payload_json["error"] == "URLError"
+    assert events[0].payload_json["register_timeouts"] == 1
+
+    # The read-only snapshot keeps the real reason between controller ticks.
+    snapshot = capacity_control.pool_capacity_state(
+        session, pool, settings=settings, now=now
+    )
+    assert snapshot["capacity_reason"] == capacity_control.REASON_RUNNER_CALLBACK_UNREACHABLE
+
+    # A reachable probe clears the stale reason again.
+    for instance in session.scalars(
+        select(ProvisionedInstance).where(ProvisionedInstance.resource_pool_id == pool.id)
+    ):
+        instance.status = "released"
+    session.flush()
+    reachable = RunnerCallbackProbe(
+        url="http://172.30.39.143:8000",
+        host="172.30.39.143",
+        configured=True,
+        reachable=True,
+        status_code=200,
+        latency_ms=2,
+        error=None,
+    )
+    monkeypatch.setattr(
+        capacity_control, "probe_runner_callback", lambda *a, **k: reachable
+    )
+    state = capacity_control.reconcile_pool(
+        session,
+        pool,
+        settings=settings,
+        now=now + timedelta(seconds=30),
+        provisioner=FakeProvisioner(sync_counts={"timeouts": 1}),
+    )
+    assert state["capacity_reason"] == capacity_control.REASON_CAPACITY_SCALE_UP
+    assert pool.capacity_reason == capacity_control.REASON_CAPACITY_SCALE_UP
+
+
 def test_reconcile_pools_handles_missing_provisioner_and_due_filter(
     session: Session, scope: dict[str, str]
 ) -> None:

@@ -207,6 +207,11 @@ class Settings(BaseSettings):
     # Base URL the runner reaches for callbacks/manifests. The fixed runner
     # shares the API host, so loopback is the default.
     runner_callback_base_url: str = "http://127.0.0.1:8000"
+    # #499: probe this URL so the operations view and capacity controller can
+    # report a missing VPC binding instead of waiting for register_timeout.
+    # Tests disable the probe to avoid outbound calls.
+    runner_callback_probe_enabled: bool = True
+    runner_callback_probe_timeout_seconds: float = 2.0
     # M8-14: forward proxy the runner injects into evaluation containers for
     # GitHub egress. Empty keeps the previous direct-network behaviour; when
     # set it must be a plain http(s) URL without embedded credentials.

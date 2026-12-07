@@ -47,6 +47,59 @@ def service_map(payload: dict) -> dict[str, dict]:
     return {service["key"]: service for service in payload["services"]}
 
 
+def test_operations_reports_runner_callback_reachability(
+    client: TestClient, configure_settings, monkeypatch
+) -> None:
+    """#499: a reachable VPC callback is ok; an unreachable one degrades ops."""
+
+    from app.api import operations as operations_api
+    from app.services.runner_callback import RunnerCallbackProbe
+
+    configure_settings(
+        RUNNER_CALLBACK_PROBE_ENABLED="true",
+        RUNNER_CALLBACK_BASE_URL="http://172.30.39.143:8000",
+        RUNNER_CALLBACK_PROBE_TIMEOUT_SECONDS="0.5",
+    )
+
+    reachable = RunnerCallbackProbe(
+        url="http://172.30.39.143:8000",
+        host="172.30.39.143",
+        configured=True,
+        reachable=True,
+        status_code=200,
+        latency_ms=7,
+        error=None,
+    )
+    monkeypatch.setattr(operations_api, "probe_runner_callback", lambda *a, **k: reachable)
+    payload = client.get("/api/v1/operations/status").json()
+    service = service_map(payload)["runner_callback"]
+    assert service["status"] == "ok"
+    assert service["summary"] == "http://172.30.39.143:8000 可达"
+    assert payload["runner_callback"]["url"] == "http://172.30.39.143:8000"
+    assert payload["runner_callback"]["reachable"] is True
+    assert payload["runner_callback"]["latency_ms"] == 7
+    assert payload["status"] == "ok"
+
+    unreachable = RunnerCallbackProbe(
+        url="http://172.30.39.143:8000",
+        host="172.30.39.143",
+        configured=True,
+        reachable=False,
+        status_code=None,
+        latency_ms=3,
+        error="URLError",
+    )
+    monkeypatch.setattr(
+        operations_api, "probe_runner_callback", lambda *a, **k: unreachable
+    )
+    payload = client.get("/api/v1/operations/status").json()
+    service = service_map(payload)["runner_callback"]
+    assert service["status"] == "degraded"
+    assert "不可达" in service["summary"]
+    assert payload["runner_callback"]["error"] == "URLError"
+    assert payload["status"] == "degraded"
+
+
 def test_operations_status_is_admin_only(
     client: TestClient, session: Session
 ) -> None:
@@ -85,6 +138,7 @@ def test_operations_status_reports_services_resources_and_database(
         "database",
         "redis",
         "object_storage",
+        "runner_callback",
         "runner",
         "worker",
         "model_gateway",
@@ -93,9 +147,14 @@ def test_operations_status_reports_services_resources_and_database(
     assert services["database"]["status"] == "ok"
     assert services["redis"]["status"] == "disabled"
     assert services["object_storage"]["status"] == "disabled"
+    assert services["runner_callback"]["status"] == "disabled"
     assert services["runner"]["status"] == "unknown"
     assert services["worker"]["status"] == "unknown"
     assert services["model_gateway"]["status"] == "unknown"
+    callback = payload["runner_callback"]
+    assert callback["configured"] is False
+    assert callback["status"] == "disabled"
+    assert callback["url"] is None
 
     database = payload["database"]
     assert database["status"] == "ok"

@@ -196,6 +196,28 @@ def test_gate_holds_shards_when_no_runner(
     assert refreshed.effective_concurrency == 0
 
 
+def test_gate_surfaces_an_unreachable_runner_callback(
+    seeded: Session, configure_settings
+) -> None:
+    """#499: the run reason names the callback outage, not generic capacity."""
+
+    configure_settings(GITHUB_TOKEN="gh-token")
+    pool = _make_pool(seeded, runners=0, key="callback")
+    pool.capacity_reason = capacity.QUEUE_REASON_RUNNER_CALLBACK_UNREACHABLE
+    seeded.flush()
+    run = _create_run(seeded, pool=pool, case_count=500, requested=8, key="callback")
+
+    outcome = dispatcher.dispatch_pending_outbox(
+        seeded, settings=get_settings(), transport=FakeTransport()
+    )
+
+    assert outcome.dispatched == 0
+    assert outcome.queued == 8
+    refreshed = seeded.get(EvalRun, run.id)
+    assert refreshed.queue_reason == "runner_callback_unreachable"
+    assert refreshed.effective_concurrency == 0
+
+
 def test_gate_releases_one_shard_at_a_time(
     seeded: Session, configure_settings
 ) -> None:
