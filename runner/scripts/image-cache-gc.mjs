@@ -50,7 +50,7 @@ function envNumber(env, name, fallback) {
   return Number.isFinite(value) ? value : fallback;
 }
 
-function parseArgs(argv, env = process.env) {
+export function parseArgs(argv, env = process.env) {
   const options = {
     dryRun: false,
     recordPath: null,

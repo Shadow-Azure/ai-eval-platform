@@ -420,7 +420,9 @@ export async function collectImageCacheGc({ run = runCommand, now = Date.now(), 
   const plan = planImageCacheGc({ images, inUseImageIds, df: dfBefore, options: resolved, now });
   const removed = [];
   const failed = [];
-  if (!dryRun) {
+  if (dryRun) {
+    for (const item of plan.remove) log(`image-cache-gc: would remove ${displayRef(item.image)} (${item.reason})`);
+  } else {
     for (const item of plan.remove) {
       const ref = displayRef(item.image);
       const result = await run("docker", ["image", "rm", item.image.id], {
@@ -466,6 +468,7 @@ export function summarizeImageCacheGc(result) {
     candidates: plan?.candidates.length ?? 0,
     protected_in_use: plan?.protectedImages.filter((item) => item.reason === "in_use").length ?? 0,
     protected_recent: plan?.protectedImages.filter((item) => item.reason === "recent").length ?? 0,
+    protected_unknown_age: plan?.protectedImages.filter((item) => item.reason === "unknown_age").length ?? 0,
     retained: plan?.keep.length ?? 0,
     planned_removed: plan?.remove.length ?? 0,
     planned_freed_bytes: plan?.plannedFreedBytes ?? 0,

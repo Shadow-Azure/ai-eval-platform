@@ -14,6 +14,7 @@ import {
   repositoryOfRef,
   summarizeImageCacheGc,
 } from "../../runner/lib/image-cache-gc.mjs";
+import { parseArgs } from "../../runner/scripts/image-cache-gc.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = join(here, "..", "..");
@@ -284,10 +285,12 @@ test("an uninspectable container aborts cleanup without removing anything", asyn
 test("dry run plans removals without calling docker image rm", async () => {
   const images = [inspectImage("a", iso(3 * DAY)), inspectImage("b", iso(2 * DAY))];
   const { run, calls } = fakeRun({ images });
+  const lines = [];
   const result = await collectImageCacheGc({
     run,
     now: NOW,
     dryRun: true,
+    log: (line) => lines.push(line),
     options: { dfPath: root, minAgeMs: 0, maxAgeMs: 30 * DAY, maxImages: 1 },
   });
   assert.equal(result.ok, true);
@@ -295,6 +298,28 @@ test("dry run plans removals without calling docker image rm", async () => {
   assert.equal(result.removed.length, 0);
   assert.equal(calls.some(([command, ...args]) => command === "docker" && args[0] === "image" && args[1] === "rm"), false);
   assert.equal(summarizeImageCacheGc(result).dry_run, true);
+  assert.match(lines.join("\n"), /would remove swebench\/x:latest/);
+});
+
+test("environment variables configure the CLI without flags", () => {
+  const { options } = parseArgs([], {
+    RUNNER_IMAGE_GC_DF_PATH: "/mnt/data",
+    RUNNER_IMAGE_GC_REPOSITORIES: "swebench/*,dataset/*",
+    RUNNER_IMAGE_GC_MIN_AGE_SECONDS: "60",
+    RUNNER_IMAGE_GC_PRESSURE_MIN_AGE_SECONDS: "5",
+    RUNNER_IMAGE_GC_MAX_IMAGES: "3",
+    RUNNER_IMAGE_GC_MAX_AGE_SECONDS: "120",
+    RUNNER_IMAGE_GC_HIGH_WATERMARK_PERCENT: "90",
+    RUNNER_IMAGE_GC_LOW_WATERMARK_PERCENT: "70",
+  });
+  assert.equal(options.dfPath, "/mnt/data");
+  assert.deepEqual(options.repositoryPatterns, ["swebench/*", "dataset/*"]);
+  assert.equal(options.minAgeMs, 60_000);
+  assert.equal(options.pressureMinAgeMs, 5_000);
+  assert.equal(options.maxImages, 3);
+  assert.equal(options.maxAgeMs, 120_000);
+  assert.equal(options.highWatermarkPercent, 90);
+  assert.equal(options.lowWatermarkPercent, 70);
 });
 
 const FAKE_DOCKER = `#!/usr/bin/env node

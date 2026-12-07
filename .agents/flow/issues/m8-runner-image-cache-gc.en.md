@@ -12,6 +12,7 @@ scope:
   - runner/**
   - tests/**
   - .github/workflows/**
+  - plans/**
 adr: []
 github:
   number: 496
