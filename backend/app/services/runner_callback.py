@@ -84,7 +84,9 @@ def probe_runner_callback(
     except HTTPError as exc:
         status_code = int(exc.code)
         error = f"HTTP {exc.code}"
-    except (URLError, OSError, TimeoutError) as exc:
+    except (URLError, OSError, TimeoutError, ValueError) as exc:
+        # ValueError covers a malformed configured URL (for example a missing
+        # scheme); it must degrade the probe, never raise into the API.
         error = type(exc).__name__
 
     latency_ms = max(0, round((perf_counter() - started) * 1000))

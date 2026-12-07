@@ -75,3 +75,19 @@ def test_probe_reports_a_connection_error_as_unreachable(
     assert probe.reachable is False
     assert probe.status_code is None
     assert probe.error == "URLError"
+
+
+def test_probe_treats_a_malformed_url_as_unreachable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _urlopen(request, timeout):  # type: ignore[no-untyped-def]
+        raise ValueError("unknown url type")
+
+    monkeypatch.setattr(runner_callback, "urlopen", _urlopen)
+
+    probe = runner_callback.probe_runner_callback("172.30.39.143:8000")
+
+    assert probe.reachable is False
+    assert probe.status_code is None
+    assert probe.error == "ValueError"
+
